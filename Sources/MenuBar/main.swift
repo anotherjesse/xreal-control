@@ -1,0 +1,3 @@
+import XrealControl
+
+XrealControlApp.main()
