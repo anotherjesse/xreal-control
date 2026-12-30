@@ -191,7 +191,7 @@ struct GlassesState: Sendable, Equatable {
 
 enum DeviceError: LocalizedError, Equatable {
     case offline, networkPermission, timeout, invalidReply, unsupported
-    case rejected(Int), invalidValue, unknownState, depthNotConfirmed
+    case rejected(Int), invalidValue, unknownState, depthNotConfirmed, eyeBusy
 
     var errorDescription: String? {
         switch self {
@@ -204,6 +204,7 @@ enum DeviceError: LocalizedError, Equatable {
         case let .rejected(status): "The glasses declined the change (\(status))."
         case .invalidValue: "The setting is outside the supported range."
         case .unknownState: "Choose a value in XREAL Control before using this shortcut."
+        case .eyeBusy: "The Eye camera is in use. Try again when it stops."
         case .depthNotConfirmed: "The glasses didn’t confirm the new depth. Check 3D Effect on the glasses."
         }
     }

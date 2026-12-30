@@ -21,6 +21,10 @@ struct Request: Equatable {
 
     static func read(_ key: ReadCommand) -> Self { Self(key.rawValue, [0x18, 0]) }
 
+    // NRRgbCameraStart / NRRgbCameraStop. Video arrives on its own port.
+    static let startEye = Self(0x2781, [0x1a, 0])
+    static let stopEye = Self(0x2782, [0x1a, 0])
+
     static func writes(for change: Control, ultraWide: Bool?) throws -> [Self] {
         func number(_ id: UInt16, _ value: Int) -> Self {
             Self(id, [0x1a, 0x02, 0x08, UInt8(value)])

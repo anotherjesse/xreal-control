@@ -154,7 +154,9 @@ struct USBClient: GlassesClient {
                     let session = GlassesSession(channel: try TCPChannel.glasses())
                     let product = TCPChannel.product()
                     let memory = DeviceMemory(connection: product.connection)
-                    var update = try session.perform(command, previous: memory.recalling(previous))
+                    let perform = { try session.perform(command, previous: memory.recalling(previous)) }
+                    // Reading is fine during a capture.
+                    var update = try command == .refresh ? perform() : EyeLock().hold(capture: false, perform)
                     update.state.name = product.name
                     memory.remember(update)
                     return update

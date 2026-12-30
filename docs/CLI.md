@@ -45,6 +45,29 @@ xreal input 2d         # Leave either 3D mode
 
 `xreal depth natural` changes only the strength. It never enables REAL 3D automatically. If the firmware refuses a depth read, use **Spatial Screen → 3D Effect** on the glasses. The command will decline the write. A normal desktop can appear split while Full SBS is active.
 
+## XREAL Eye camera
+
+With the Eye attached, capture straight to the Mac over USB:
+
+```sh
+xreal eye photo                      # xreal-eye-DATE.jpg in this folder
+xreal eye photo ~/Desktop/desk.jpg
+xreal eye record clip.mp4            # Control-C stops and saves
+xreal eye record clip.mp4 --seconds 10
+xreal eye stream | ffplay -f hevc -  # Live preview
+```
+
+The glasses send 1280×720 HEVC at about 30 fps, without sound. A photo is a frame of that video, so use the glasses’ own Quick Button for full-resolution photos. Setting changes from the app and `xreal` are declined while the camera runs, because overlapping them can make the glasses stop answering. Avoid the glasses’ own menu too. Existing files are never replaced. If the connection drops, the recording up to that point is saved.
+
+To use the Eye as a webcam, relay the stream to OBS with [ffmpeg](https://ffmpeg.org):
+
+```sh
+xreal eye stream | ffmpeg -framerate 30 -f hevc -i - -c:v h264_videotoolbox -realtime 1 \
+  -b:v 8M -g 30 -bf 0 -f mpegts "udp://127.0.0.1:5999?pkt_size=1316"
+```
+
+In OBS, add a **Media Source**, turn off **Local File**, and enter `udp://127.0.0.1:5999` with the format `mpegts`. Then click **Start Virtual Camera** and choose **OBS Virtual Camera** in the video call.
+
 ## Mac display
 
 ```sh

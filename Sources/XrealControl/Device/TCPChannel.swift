@@ -14,18 +14,21 @@ final class TCPChannel: ControlChannel {
     private let timeout: UInt64
     private var deadline: UInt64 = 0
 
-    static func glasses() throws -> TCPChannel {
-        // Don't send requests over unrelated interfaces while unplugged.
+    static func glasses(port: UInt16 = 52999, timeoutMS: UInt64 = 1_300) throws -> TCPChannel {
+        guard hasGlassesInterface() else { throw DeviceError.offline }
+        return try TCPChannel(address: "169.254.2.1", port: port, timeoutMS: timeoutMS)
+    }
+
+    /// Don't send requests over unrelated interfaces while unplugged.
+    static func hasGlassesInterface() -> Bool {
         var addresses: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addresses) == 0, let first = addresses else { throw DeviceError.offline }
+        guard getifaddrs(&addresses) == 0, let first = addresses else { return false }
         defer { freeifaddrs(first) }
-        let hasInterface = Swift.sequence(first: first, next: { $0.pointee.ifa_next }).contains {
+        return Swift.sequence(first: first, next: { $0.pointee.ifa_next }).contains {
             guard let address = $0.pointee.ifa_addr, address.pointee.sa_family == AF_INET else { return false }
             let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
             return UInt32(bigEndian: ip) >> 8 == 0xa9fe02
         }
-        guard hasInterface else { throw DeviceError.offline }
-        return try TCPChannel(address: "169.254.2.1", port: 52999)
     }
 
     static func product() -> (name: String, connection: String?) {
@@ -133,16 +136,27 @@ final class TCPChannel: ControlChannel {
                 send(descriptor, bytes.baseAddress! + offset, packet.count - offset, 0)
             }
         }
-        for _ in 0..<64 {
-            let header = try receive(6)
-            let command = UInt16(header[0]) << 8 | UInt16(header[1])
-            let size = Int(header.suffix(4).uint32BE)
-            guard size <= 65_536 else { throw DeviceError.invalidReply }
-            if let property = try Property.decode(command: command, payload: receive(size),
+        // Any number of events may be queued ahead of the reply after a long
+        // recording. The deadline covers the whole exchange.
+        while true {
+            let (command, payload) = try message(limit: 65_536)
+            if let property = try Property.decode(command: command, payload: payload,
                                                    matching: request, transaction: sequence) {
                 return property
             }
         }
-        throw DeviceError.invalidReply
+    }
+
+    /// The next message of a one-way stream, with a fresh deadline.
+    func nextMessage(limit: Int) throws -> (command: UInt16, payload: [UInt8]) {
+        deadline = DispatchTime.now().uptimeNanoseconds + timeout
+        return try message(limit: limit)
+    }
+
+    private func message(limit: Int) throws -> (command: UInt16, payload: [UInt8]) {
+        let header = try receive(6)
+        let size = Int(header.suffix(4).uint32BE)
+        guard size <= limit else { throw DeviceError.invalidReply }
+        return (UInt16(header[0]) << 8 | UInt16(header[1]), try receive(size))
     }
 }

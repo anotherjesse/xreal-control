@@ -37,6 +37,8 @@ xreal sbs toggle              # Full side-by-side ↔ 2D
 xreal real3d toggle           # On-device conversion ↔ 2D
 xreal input 2d                # Return to normal input
 xreal resolutions
+xreal eye photo               # With an XREAL Eye attached
+xreal eye record clip.mp4
 xreal status --json
 ```
 
@@ -85,7 +87,7 @@ The debug preview uses simulated glasses, simulated displays and separate prefer
 
 With glasses attached, `XREAL_LIVE=1 swift test` adds a hardware read and a Quartz configuration check. The latter stages and cancels changes before they take effect. All glasses writes in the test suite go to simulated devices.
 
-The app and CLI talk to the glasses over their local USB network interface at `169.254.2.1:52999`. They use the macOS display APIs for mirroring and display modes. The app registers only the configured global key combinations. It does not use the IMU, play video, upload data or flash firmware. The firmware menu item opens [XREAL’s update page](https://www.xreal.com/ota/).
+The app and CLI talk to the glasses over their local USB network interface at `169.254.2.1:52999`. They use the macOS display APIs for mirroring and display modes. The app registers only the configured global key combinations. The `xreal eye` commands also read the Eye’s video from port `52995` while they run. It does not use the IMU, upload data or flash firmware. The firmware menu item opens [XREAL’s update page](https://www.xreal.com/ota/).
 
 ## Credits
 

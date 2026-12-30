@@ -41,6 +41,7 @@ enum CLICommand: Equatable {
     case display(DisplayRequest)
     case shortcuts([String])
     case desktop(DesktopRequest)
+    case eye(EyeRequest)
 }
 
 struct CLIArguments: Equatable {
@@ -54,6 +55,13 @@ struct CLIArguments: Equatable {
         let words = arguments.filter { $0 != "--json" && $0 != "--keep" }.map { $0.lowercased() }
         if words.contains("--help") || words.contains("-h") {
             command = .help
+            return
+        }
+        if words.first == "eye" {
+            // File names keep their case.
+            let original = arguments.filter { $0 != "--json" }
+            command = .eye(try EyeRequest(Array(original.dropFirst())))
+            if json, command == .eye(.stream) { throw CLIError.usage("--json can’t be combined with a video stream.") }
             return
         }
         command = try Self.parse(words)

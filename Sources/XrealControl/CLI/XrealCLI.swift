@@ -29,6 +29,11 @@ package enum XrealCLI {
       firmware                             Read glasses firmware version
       firmware-updates                     Open XREAL’s update page
 
+    XREAL Eye camera (1280×720, 30 fps, no sound)
+      eye photo [FILE.jpg]
+      eye record [FILE.mp4] [--seconds N]  Control-C also stops and saves
+      eye stream                           Raw HEVC on standard output
+
     Mac display
       display                             Current configuration
       mirror on|off|toggle
@@ -55,7 +60,8 @@ package enum XrealCLI {
         do {
             let options = try CLIArguments(arguments)
             let result = try await execute(options)
-            print(try result.render(json: options.json))
+            // Standard output belongs to the video while streaming.
+            if options.command != .eye(.stream) { print(try result.render(json: options.json)) }
             return 0
         } catch {
             let exitCode = (error as? CLIError)?.exitCode ?? 1
@@ -101,6 +107,8 @@ package enum XrealCLI {
                 throw CLIError.operation("Couldn’t access the app’s shortcut preferences.")
             }
             return try ShortcutCommands.run(arguments, defaults: defaults)
+        case let .eye(request):
+            return try await EyeCommands.run(request)
         case let .desktop(command):
             return try await DesktopBridge.run(command)
         }
