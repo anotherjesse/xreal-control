@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import os
@@ -47,7 +48,10 @@ package enum BrowserHost {
             input.start()
         }
 
-        var display = StereoDisplay(client: USBClient())
+        var display = StereoDisplay(
+            client: USBClient(),
+            displaySystem: { QuartzDisplays(finish: { CGCompleteDisplayConfiguration($0, .forAppOnly) }) }
+        )
         for await message in commands {
             let reqId = message["id"] as? Int
             func reply(_ body: [String: Any]) {
@@ -59,10 +63,25 @@ package enum BrowserHost {
             switch message["type"] as? String {
             case "hello", "enter":
                 let entering = message["type"] as? String == "enter"
+                let stereo = (message["stereo"] as? Bool) ?? true
                 do {
-                    let name = try await entering ? display.enter() : display.name()
+                    let info = try await entering ? display.enter(stereo: stereo) : display.info()
                     let epoch = state.withLock { $0.epoch }
-                    reply(["type": entering ? "entered" : "hello", "ok": true, "name": name, "e": epoch])
+                    var payload: [String: Any] = [
+                        "type": entering ? "entered" : "hello",
+                        "ok": true,
+                        "name": info.name,
+                        "e": epoch,
+                    ]
+                    if !info.firmware.isEmpty { payload["firmware"] = info.firmware }
+                    if let screenSize = info.screenSize { payload["screenSize"] = screenSize }
+                    if let distance = info.distance { payload["distance"] = distance }
+                    if let hz = info.refreshHz { payload["hz"] = hz }
+                    if let width = info.width, let height = info.height {
+                        payload["displayWidth"] = width
+                        payload["displayHeight"] = height
+                    }
+                    reply(payload)
                 } catch {
                     reply(["type": entering ? "entered" : "hello", "ok": false,
                            "error": explain(error, usbConnected: TCPChannel.product().connection != nil)])
@@ -177,47 +196,257 @@ struct PoseSnapshot: Sendable, Equatable {
     }
 }
 
-/// Puts the glasses into head-locked Full SBS and later undoes only the
-/// settings it changed. The page does the head tracking, so Anchor and the
-/// stabilizer would otherwise compensate for the same movement twice.
+struct DisplayInfo: Sendable, Equatable {
+    var name: String
+    var firmware: String = ""
+    var screenSize: Int?
+    var distance: Int?
+    var refreshHz: Double?
+    var width: Int?
+    var height: Int?
+}
+
+/// Puts the glasses into head-locked Follow mode (and Full SBS when stereo is
+/// requested), un-mirrors and promotes the macOS display to its highest safe
+/// refresh rate via `.forAppOnly` Quartz configuration, and later restores
+/// only the settings it changed.
 struct StereoDisplay {
-    let client: any GlassesClient
-    private var undo: [Control] = []
+    private enum SavedMirrorRole: Equatable {
+        case glassesFollowed(source: CGDirectDisplayID)
+        case otherFollowedGlasses(follower: CGDirectDisplayID)
 
-    init(client: any GlassesClient) { self.client = client }
-
-    func name() async throws -> String {
-        try await client.perform(.refresh, previous: GlassesState()).state.name
+        func matches(_ plan: MirrorChange, glassesID: CGDirectDisplayID) -> Bool {
+            guard plan.enabling else { return false }
+            return switch self {
+            case let .glassesFollowed(source):
+                plan.follower == glassesID && plan.source == source
+            case let .otherFollowedGlasses(follower):
+                plan.follower == follower && plan.source == glassesID
+            }
+        }
     }
 
-    mutating func enter() async throws -> String {
-        guard undo.isEmpty else { return try await name() }
+    let client: any GlassesClient
+    private let makeDisplaySystem: (@MainActor @Sendable () -> (any DisplaySystem)?)?
+    private let pollIntervalNs: UInt64
+    private var active = false
+    private var undo: [Control] = []
+    private var restoreMirror: SavedMirrorRole?
+    private var restoreVideoMode: VideoMode?
+    private var switchedToSBS = false
+
+    init(client: any GlassesClient,
+         displaySystem: (@MainActor @Sendable () -> (any DisplaySystem)?)? = nil,
+         pollIntervalNs: UInt64 = 100_000_000) {
+        self.client = client
+        self.makeDisplaySystem = displaySystem
+        self.pollIntervalNs = pollIntervalNs
+    }
+
+    func name() async throws -> String {
+        try await info().name
+    }
+
+    func info() async throws -> DisplayInfo {
+        let state = try await client.perform(.refresh, previous: GlassesState()).state
+        let mac = await readQuartzSnapshot()
+        return Self.makeInfo(state: state, mac: mac)
+    }
+
+    @discardableResult
+    mutating func enter(stereo: Bool = true) async throws -> DisplayInfo {
+        guard !active else { return try await info() }
+        let hadQuartzDisplay = await readQuartzSnapshot() != nil
         let before = try await client.perform(.refresh, previous: GlassesState()).state
+        var current = before
+        active = true
+        switchedToSBS = false
         do {
-            if let mode = before.mode, mode != .follow { try await change(.mode(.follow), undo: .mode(mode)) }
-            if before.features[.stabilizer] == true {
-                try await change(.feature(.stabilizer, false), undo: .feature(.stabilizer, true))
+            // Force Follow whenever mode isn't live-confirmed as Follow (e.g. older firmware
+            // without spatialMode readback, or stale DeviceMemory after a frame-button press).
+            if current.mode != .follow || !current.modeIsLive {
+                let undoMode: Control? = if let mode = before.mode, mode != .follow { .mode(mode) } else { nil }
+                do {
+                    current = try await change(.mode(.follow), previous: current, undo: undoMode)
+                } catch DeviceError.unsupported where before.mode == nil {
+                    // Firmware without spatial mode commands is already head-locked.
+                }
             }
-            if before.inputMode != .fullSBS {
-                try await change(.inputMode(.fullSBS), undo: .inputMode(before.inputMode ?? .normal))
+
+            // Disable Smooth Follow / stabilizer if enabled or unreadable, checking the
+            // state returned *after* switching to Follow because mode changes can alter it.
+            if current.features[.stabilizer] != false {
+                let undoStabilizer: Control? = before.features[.stabilizer] == true ? .feature(.stabilizer, true) : nil
+                do {
+                    current = try await change(.feature(.stabilizer, false), previous: current, undo: undoStabilizer)
+                } catch DeviceError.unsupported where before.features[.stabilizer] == nil {
+                    // Older firmware without stabilizer support.
+                }
+            }
+
+            if stereo, current.inputMode != .fullSBS {
+                current = try await change(.inputMode(.fullSBS), previous: current,
+                                           undo: .inputMode(before.inputMode ?? .normal))
+                switchedToSBS = true
+                // Re-verify stabilizer in case entering Full SBS re-enabled it on firmware.
+                if current.features[.stabilizer] == true {
+                    current = (try? await client.perform(.set(.feature(.stabilizer, false)), previous: current).state) ?? current
+                }
             }
         } catch {
             await restore()
             throw error
         }
-        return before.name
+
+        let mac = await configureQuartzForSession(stereo: stereo, waitForDisplay: hadQuartzDisplay || switchedToSBS)
+        return Self.makeInfo(state: current, mac: mac)
     }
 
     mutating func restore() async {
+        let neededNormalReload = switchedToSBS && (restoreMirror != nil || restoreVideoMode != nil)
         while let control = undo.popLast() {
             _ = try? await client.perform(.set(control), previous: GlassesState())
         }
+        await restoreQuartzAfterSession(waitForReconnect: neededNormalReload)
+        restoreMirror = nil
+        restoreVideoMode = nil
+        switchedToSBS = false
+        active = false
     }
 
-    private mutating func change(_ control: Control, undo previous: Control) async throws {
+    private mutating func change(_ control: Control, previous: GlassesState, undo previousControl: Control?) async throws -> GlassesState {
         // Recorded first: a write that times out may still have taken effect.
-        undo.append(previous)
-        _ = try await client.perform(.set(control), previous: GlassesState())
+        if let previousControl { undo.append(previousControl) }
+        return try await client.perform(.set(control), previous: previous).state
+    }
+
+    private static func makeInfo(state: GlassesState, mac: MacDisplay?) -> DisplayInfo {
+        let hz = mac.flatMap { $0.glasses.current.milliHertz > 0 ? Double($0.glasses.current.milliHertz) / 1000.0 : nil }
+        return DisplayInfo(
+            name: state.name,
+            firmware: state.firmware,
+            screenSize: state.screenSize,
+            distance: state.distance,
+            refreshHz: hz,
+            width: mac?.glasses.current.resolution.width,
+            height: mac?.glasses.current.resolution.height
+        )
+    }
+
+    private static func isWide(_ resolution: Resolution) -> Bool {
+        Double(resolution.width) / Double(max(1, resolution.height)) > 2.5
+    }
+
+    private static func hasWideMode(_ display: MacDisplay) -> Bool {
+        isWide(display.glasses.current.resolution) || display.glasses.modes.contains { isWide($0.resolution) }
+    }
+
+    private func readQuartzSnapshot() async -> MacDisplay? {
+        guard let makeDisplaySystem else { return nil }
+        return await MainActor.run { makeDisplaySystem()?.read() }
+    }
+
+    private mutating func configureQuartzForSession(stereo: Bool, waitForDisplay: Bool) async -> MacDisplay? {
+        guard let makeDisplaySystem else { return nil }
+        var current = await MainActor.run { makeDisplaySystem()?.read() }
+        if current == nil && !waitForDisplay { return nil }
+
+        // Wait for Full SBS EDID re-enumeration (~0.5–2 s HPD cycle on real hardware)
+        // with two consecutive consistent wide snapshots before touching modes.
+        if stereo {
+            var steady = 0
+            for _ in 0..<45 {
+                if let snap = current, Self.hasWideMode(snap) {
+                    steady += 1
+                    if steady >= 2 { break }
+                } else {
+                    steady = 0
+                }
+                try? await Task.sleep(nanoseconds: pollIntervalNs)
+                current = await MainActor.run { makeDisplaySystem()?.read() }
+            }
+        }
+
+        guard current != nil else { return nil }
+
+        // Un-mirror so Chrome places fullscreen directly onto the glasses at native timing.
+        let unmirroredResult: (MacDisplay?, SavedMirrorRole?) = await MainActor.run {
+            guard let system = makeDisplaySystem(), let latest = system.read() else { return (nil, nil) }
+            guard latest.mirrored, let unmirror = latest.mirrorChange, !unmirror.enabling else {
+                return (latest, nil)
+            }
+            guard (try? system.setMirroring(unmirror, on: latest)) != nil else { return (latest, nil) }
+            let after = system.read()
+            let role: SavedMirrorRole? = if let after, let inverse = after.mirrorChange, inverse.enabling {
+                inverse.follower == after.glasses.id
+                    ? .glassesFollowed(source: inverse.source)
+                    : .otherFollowedGlasses(follower: inverse.follower)
+            } else {
+                nil
+            }
+            return (after, role)
+        }
+        if let undoMirror = unmirroredResult.1 {
+            restoreMirror = undoMirror
+            try? await Task.sleep(nanoseconds: pollIntervalNs)
+        }
+
+        // Select the native wide SBS mode (or current mono resolution) at its highest safe refresh rate.
+        let modeResult: (MacDisplay?, VideoMode?) = await MainActor.run {
+            guard let system = makeDisplaySystem(), let latest = system.read() else { return (nil, nil) }
+            let modes = latest.glasses.modes
+            let candidates: [VideoMode]
+            if stereo {
+                let wideNonHiDPI = modes.filter { Self.isWide($0.resolution) && !$0.resolution.hiDPI }
+                let wideAll = wideNonHiDPI.isEmpty ? modes.filter { Self.isWide($0.resolution) } : wideNonHiDPI
+                candidates = wideAll.sorted {
+                    let areaA = $0.resolution.width * $0.resolution.height
+                    let areaB = $1.resolution.width * $1.resolution.height
+                    if areaA != areaB { return areaA > areaB }
+                    return $0.milliHertz > $1.milliHertz
+                }
+            } else {
+                let targetRes = latest.glasses.current.resolution
+                candidates = modes.filter { $0.resolution == targetRes }.sorted { $0.milliHertz > $1.milliHertz }
+            }
+            guard let best = candidates.first, best != latest.glasses.current else {
+                return (latest, nil)
+            }
+            let previous = latest.glasses.current
+            guard (try? system.setMode(best, for: .glasses, on: latest)) != nil else {
+                return (latest, nil)
+            }
+            return (system.read() ?? latest, previous)
+        }
+        if let previousMode = modeResult.1 {
+            restoreVideoMode = previousMode
+        }
+        return modeResult.0
+    }
+
+    private func restoreQuartzAfterSession(waitForReconnect: Bool) async {
+        guard let makeDisplaySystem, restoreMirror != nil || restoreVideoMode != nil else { return }
+        if waitForReconnect {
+            for _ in 0..<30 {
+                let snap = await MainActor.run { makeDisplaySystem()?.read() }
+                if let snap, !Self.isWide(snap.glasses.current.resolution) { break }
+                try? await Task.sleep(nanoseconds: pollIntervalNs)
+            }
+        }
+        let savedMode = restoreVideoMode
+        let savedMirror = restoreMirror
+        await MainActor.run {
+            guard let system = makeDisplaySystem() else { return }
+            if let savedMode, let latest = system.read(),
+               latest.glasses.modes.contains(savedMode), latest.glasses.current != savedMode {
+                try? system.setMode(savedMode, for: .glasses, on: latest)
+            }
+            if let savedMirror, let latest = system.read(),
+               !latest.mirrored, let plan = latest.mirrorChange,
+               savedMirror.matches(plan, glassesID: latest.glasses.id) {
+                try? system.setMirroring(plan, on: latest)
+            }
+        }
     }
 }
 

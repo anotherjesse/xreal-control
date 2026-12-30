@@ -88,18 +88,74 @@ import Testing
         var state: GlassesState
         var writes: [Control] = []
         let failure: Control?
-        init(_ state: GlassesState, failure: Control? = nil) { self.state = state; self.failure = failure }
+        var enableStabilizerOnFollow = false
+        var enableStabilizerOnSBS = false
+        init(_ state: GlassesState, failure: Control? = nil,
+             enableStabilizerOnFollow: Bool = false, enableStabilizerOnSBS: Bool = false) {
+            self.state = state
+            self.failure = failure
+            self.enableStabilizerOnFollow = enableStabilizerOnFollow
+            self.enableStabilizerOnSBS = enableStabilizerOnSBS
+        }
         func perform(_ command: DeviceCommand, previous: GlassesState) async throws -> DeviceUpdate {
             guard case let .set(control) = command else { return DeviceUpdate(state: state) }
             writes.append(control)
             if control == failure { throw DeviceError.timeout }
             state.record(control)
+            if control == .mode(.follow), enableStabilizerOnFollow { state.features[.stabilizer] = true }
+            if control == .inputMode(.fullSBS), enableStabilizerOnSBS { state.features[.stabilizer] = true }
             return DeviceUpdate(state: state, action: control)
         }
     }
 
+    @MainActor
+    private final class SimulatedQuartzSystem: DisplaySystem {
+        var phase = 0
+        var mirrored = true
+        let mode2D = VideoMode(resolution: Resolution(width: 1920, height: 1080, hiDPI: false), milliHertz: 60_000)
+        let sbs60 = VideoMode(resolution: Resolution(width: 3840, height: 1080, hiDPI: false), milliHertz: 60_000)
+        let sbs90 = VideoMode(resolution: Resolution(width: 3840, height: 1080, hiDPI: false), milliHertz: 90_000)
+        var currentMode: VideoMode
+        var modeChanges: [VideoMode] = []
+        var mirrorChanges: [MirrorChange] = []
+
+        init() { currentMode = mode2D }
+
+        func read() -> MacDisplay? {
+            phase += 1
+            // Simulate HPD cycle: phase 1 (2D before switch), phase 2 (2D lingering),
+            // phase 3 (HPD disconnect nil), phase 4+ (3840x1080 SBS enumerated at 60 Hz, 90 Hz available).
+            if phase == 3 { return nil }
+            let inSBS = phase >= 4 && phase < 100
+            if phase == 4 && currentMode == mode2D { currentMode = sbs60 }
+            let modes = inSBS ? [sbs60, sbs90] : [mode2D]
+            let glasses = ScreenModes(id: inSBS ? 9 : 3, current: currentMode, modes: modes)
+            let change = mirrored
+                ? MirrorChange(follower: glasses.id, source: 0)
+                : MirrorChange(follower: glasses.id, source: 1)
+            return MacDisplay(
+                name: "XREAL One",
+                glasses: glasses,
+                desktop: glasses,
+                desktopBounds: CGSize(width: currentMode.resolution.width, height: currentMode.resolution.height),
+                mirrored: mirrored,
+                mirrorChange: change
+            )
+        }
+
+        func setMode(_ mode: VideoMode, for target: DisplayTarget, on display: MacDisplay) throws {
+            modeChanges.append(mode)
+            currentMode = mode
+        }
+
+        func setMirroring(_ change: MirrorChange, on display: MacDisplay) throws {
+            mirrorChanges.append(change)
+            mirrored = change.enabling
+        }
+    }
+
     @Test func displayRestoresOnlyWhatItChanged() async throws {
-        var state = GlassesState(mode: .anchor, inputMode: .real3D)
+        var state = GlassesState(mode: .anchor, modeIsLive: true, inputMode: .real3D)
         state.features[.stabilizer] = true
         let client = Recorder(state)
         var display = StereoDisplay(client: client)
@@ -111,11 +167,71 @@ import Testing
         #expect(await client.writes.suffix(3) == [.inputMode(.real3D), .feature(.stabilizer, true), .mode(.anchor)])
         #expect(await client.writes.count == 6)
 
-        let ready = Recorder(GlassesState(mode: .follow, inputMode: .fullSBS))
+        let ready = Recorder(GlassesState(mode: .follow, modeIsLive: true, inputMode: .fullSBS,
+                                          features: [.stabilizer: false]))
         display = StereoDisplay(client: ready)
         _ = try await display.enter()
         await display.restore()
         #expect(await ready.writes.isEmpty)
+    }
+
+    @Test func unverifiedModeAndSideEffectStabilizerAreForcedCleanly() async throws {
+        // Stale remembered `.follow` (modeIsLive == false) and unknown stabilizer (nil) must still be forced,
+        // without inventing bogus undo writes on exit.
+        let stale = Recorder(GlassesState(mode: .follow, modeIsLive: false, inputMode: .fullSBS))
+        var display = StereoDisplay(client: stale)
+        _ = try await display.enter()
+        #expect(await stale.writes == [.mode(.follow), .feature(.stabilizer, false)])
+        await display.restore()
+        #expect(await stale.writes.count == 2)
+
+        // Switching to Follow or Full SBS that turns stabilizer back on is caught and disabled;
+        // stereo: false enforces head-lock without Full SBS.
+        let sideEffects = Recorder(
+            GlassesState(mode: .anchor, modeIsLive: true, inputMode: .normal, features: [.stabilizer: false]),
+            enableStabilizerOnFollow: true,
+            enableStabilizerOnSBS: true
+        )
+        var sbsDisplay = StereoDisplay(client: sideEffects)
+        _ = try await sbsDisplay.enter(stereo: true)
+        #expect(await sideEffects.state.features[.stabilizer] == false)
+        #expect(await sideEffects.writes == [
+            .mode(.follow), .feature(.stabilizer, false), .inputMode(.fullSBS), .feature(.stabilizer, false)
+        ])
+        await sbsDisplay.restore()
+        #expect(await sideEffects.writes.suffix(2) == [.inputMode(.normal), .mode(.anchor)])
+
+        let mono = Recorder(GlassesState(mode: .anchor, modeIsLive: true, inputMode: .normal,
+                                         features: [.stabilizer: true]))
+        var monoDisplay = StereoDisplay(client: mono)
+        _ = try await monoDisplay.enter(stereo: false)
+        #expect(await mono.writes == [.mode(.follow), .feature(.stabilizer, false)])
+        await monoDisplay.restore()
+        #expect(await mono.writes.suffix(2) == [.feature(.stabilizer, true), .mode(.anchor)])
+    }
+
+    @MainActor
+    @Test func quartzWaitsForSbsHotplugUnmirrorsAndPromotesRefreshRate() async throws {
+        let quartz = SimulatedQuartzSystem()
+        let hwState = GlassesState(name: "XREAL One", firmware: "2.1.0", mode: .follow, modeIsLive: true,
+                                   inputMode: .normal, screenSize: 95, distance: 40,
+                                   features: [.stabilizer: false])
+        let client = Recorder(hwState)
+        var display = StereoDisplay(client: client, displaySystem: { quartz }, pollIntervalNs: 500_000)
+        let info = try await display.enter(stereo: true)
+        #expect(info.name == "XREAL One")
+        #expect(info.screenSize == 95)
+        #expect(info.distance == 40)
+        #expect(info.width == 3840 && info.height == 1080)
+        #expect(info.refreshHz == 90.0)
+        #expect(!quartz.mirrored)
+        #expect(quartz.modeChanges == [quartz.sbs90])
+
+        // Simulate returning to 2D on hardware restore (with re-enumerated display ID 9 -> 3).
+        quartz.phase = 100
+        quartz.currentMode = quartz.mode2D
+        await display.restore()
+        #expect(quartz.mirrored)
     }
 
     @Test func failedSwitchRollsBack() async {
