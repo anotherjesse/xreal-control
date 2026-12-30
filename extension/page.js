@@ -26,6 +26,9 @@
   const EYE_HEIGHT = 1.6;
   const NECK_TO_EYES = [0, 0.075, -0.08];
   const RAD = Math.PI / 180;
+  const PREDICTION_TAU = 0.05;
+  const MAX_HORIZON_MS = 85;
+  const ACCEL_CAP_RATIO = 0.6;
   const clamp = (v, low, high) => Math.min(high, Math.max(low, v));
 
   // --- Quaternions as [x, y, z, w] ---
@@ -148,6 +151,7 @@
       case 'settings':
         Object.assign(settings, data.settings);
         if (typeof data.hasCustomFov === 'boolean') hasCustomFov = data.hasCustomFov;
+        if (active) active.needsResize = true;
         applyOptics();
         break;
       case 'pose':
@@ -188,22 +192,49 @@
   });
 
   // --- Emulated headset ---
+  let iwerSymbols = null;
   let device, controller, active = null;
+
+  /** Direct symbol lookup when exported by IWER, with fallback scan. */
+  const internals = (object, key, sym) => {
+    if (!object) return undefined;
+    if (sym && object[sym]) return object[sym];
+    const found = Object.getOwnPropertySymbols(object).find((s) => object[s] && key in Object(object[s]));
+    return found ? object[found] : undefined;
+  };
+
+  function viewportMetrics() {
+    if (active && !active.needsResize && active.metrics) return active.metrics;
+    const w = innerWidth;
+    const h = Math.max(1, innerHeight);
+    const dpr = devicePixelRatio || 1;
+    const metrics = {
+      cssWidth: w,
+      cssHeight: h,
+      dpr,
+      pixelWidth: Math.round(w * dpr),
+      pixelHeight: Math.round(h * dpr),
+    };
+    if (active) active.metrics = metrics;
+    return metrics;
+  }
 
   function applyOptics() {
     if (!device) return;
+    const { cssWidth, cssHeight } = viewportMetrics();
     device.ipd = settings.ipd / 1000;
-    const width = innerWidth * (device.stereoEnabled ? 0.5 : 1);
-    const aspect = width / Math.max(1, innerHeight);
+    const eyeWidth = cssWidth * (device.stereoEnabled ? 0.5 : 1);
+    const aspect = eyeWidth / cssHeight;
     device.fovy = 2 * Math.atan(Math.tan((effectiveDiagonalFov() * RAD) / 2) / Math.hypot(1, aspect));
   }
 
-  /** IWER keeps its state under symbols. Finds the one holding a given key. */
-  const internals = (object, key) =>
-    object[Object.getOwnPropertySymbols(object).find((symbol) => object[symbol] && key in Object(object[symbol]))];
+  const displaySize = () => {
+    const { pixelWidth, pixelHeight } = viewportMetrics();
+    return [pixelWidth, pixelHeight];
+  };
 
-  const displaySize = () => [Math.round(innerWidth * devicePixelRatio), Math.round(innerHeight * devicePixelRatio)];
-  const isImmersiveLayer = (layer) => !!active && !!layer && internals(layer, 'session')?.session === active.session;
+  const isImmersiveLayer = (layer) =>
+    !!active && !!layer && internals(layer, 'session', iwerSymbols?.P_WEBGL_LAYER)?.session === active.session;
 
   // IWER reports the canvas's live drawingBuffer size as XRWebGLLayer's dimensions,
   // which breaks renderers like Three.js that call setPixelRatio(1) before reading
@@ -222,20 +253,28 @@
   }
 
   // IWER treats an inline preview like a headset session: it covers the page
-  // with the preview's canvas and refuses an immersive session beside it.
-  // Browsers leave previews in the page, so undo both.
+  // with the preview's canvas and refuses an immersive session beside it, and
+  // its default onBaseLayerSet resets canvas.width/height to CSS pixels on
+  // every updateRenderState() call (including depthNear/depthFar changes).
   function allowInline(system) {
-    const headset = internals(device, 'onBaseLayerSet');
+    const headset = internals(device, 'onBaseLayerSet', iwerSymbols?.P_DEVICE);
     const attach = headset.onBaseLayerSet;
     headset.onBaseLayerSet = (layer) => {
       if (!isImmersiveLayer(layer)) return;
-      attach(layer);
+      const canvas = layer?.context?.canvas;
+      if (!canvas) return;
+      if (active.canvas !== canvas) {
+        if (typeof headset.attachCanvas === 'function') headset.attachCanvas(canvas);
+        else attach(layer);
+        active.canvas = canvas;
+        active.needsResize = true;
+      }
       fitCanvas();
     };
     return (session) => {
       system.activeSession = undefined;
-      // Both sessions draw to the same canvas, so previews wait their turn.
-      const state = internals(session, 'onDeviceFrame');
+      // Both sessions draw to the same canvas, so previews pause cleanly while active.
+      const state = internals(session, 'onDeviceFrame', iwerSymbols?.P_SESSION);
       const drawFrame = state.onDeviceFrame;
       let pausedWhileActive = false;
       state.onDeviceFrame = (...args) => {
@@ -244,7 +283,7 @@
             pausedWhileActive = true;
             active.listeners.signal.addEventListener('abort', () => {
               pausedWhileActive = false;
-              if (!internals(session, 'ended')?.ended) {
+              if (!internals(session, 'ended', iwerSymbols?.P_SESSION)?.ended) {
                 state.deviceFrameHandle = requestAnimationFrame(state.onDeviceFrame);
               }
             }, { once: true });
@@ -263,9 +302,55 @@
     };
   }
 
+  /**
+   * Wraps an immersive XRSession so:
+   * 1. Browser VSync timestamps (`rafTs`) drive refresh-rate estimation, movement dt,
+   *    app `XRFrameRequestCallback` timestamps, and `XRFrame.predictedDisplayTime`.
+   * 2. Canvas dimensions and FOV optics update *before* IWER builds projection matrices.
+   */
+  function adoptImmersive(session, current) {
+    const state = internals(session, 'onDeviceFrame', iwerSymbols?.P_SESSION);
+    if (!state) return session;
+    current.sessionState = state;
+    if (current.refreshHz > 0) {
+      state.nominalFrameRate = current.refreshHz;
+    }
+
+    const drawDeviceFrame = state.onDeviceFrame;
+    state.onDeviceFrame = (rafTs) => {
+      if (state.ended) return;
+      const now = performance.now();
+      const vsyncTs = typeof rafTs === 'number' && rafTs > 0 ? rafTs : now;
+      if (active === current) {
+        current.onVSync(vsyncTs, now);
+        if (current.needsResize || !current.canvas) {
+          fitCanvas();
+          applyOptics();
+        }
+      }
+      drawDeviceFrame();
+    };
+
+    // Rebind the already-scheduled first frame so frame 1 also receives rafTs.
+    if (state.deviceFrameHandle) {
+      cancelAnimationFrame(state.deviceFrameHandle);
+      state.deviceFrameHandle = requestAnimationFrame(state.onDeviceFrame);
+    }
+
+    const origRAF = session.requestAnimationFrame.bind(session);
+    session.requestAnimationFrame = (callback) => {
+      if (typeof callback !== 'function') return origRAF(callback);
+      return origRAF((fallbackTime, frame) => {
+        callback(current.frameTime > 0 ? current.frameTime : fallbackTime, frame);
+      });
+    };
+    return session;
+  }
+
   function install() {
     if (device) return;
     const iwer = loadIWER();
+    iwerSymbols = iwer;
     device = new iwer.XRDevice({
       ...iwer.metaQuest3,
       name: 'XREAL',
@@ -292,7 +377,7 @@
     const xr = navigator.xr;
     const requestSession = xr.requestSession.bind(xr);
     const supported = new Set(device.supportedFeatures);
-    const adoptInline = allowInline(internals(xr, 'grantSession'));
+    const adoptInline = allowInline(internals(xr, 'grantSession', iwer.P_SYSTEM));
     Object.defineProperty(xr, 'requestSession', {
       configurable: true, writable: true,
       value: async (mode, options = {}) => {
@@ -313,8 +398,9 @@
           await current.begin();
           if (current.cancelled) throw new DOMException('The immersive session was cancelled.', 'AbortError');
           const session = await requestSession(mode, options);
-          session.addEventListener('end', () => current.end(), { once: true });
           current.session = session;
+          adoptImmersive(session, current);
+          session.addEventListener('end', () => current.end(), { once: true });
           if (current.cancelled) session.end();
           return session;
         } catch (error) {
@@ -334,6 +420,55 @@
     walked = [0, 0];
     listeners = new AbortController();
     refreshHz = 60;
+    periodMs = 1000 / 60;
+    vsyncDeltas = [];
+    lastVsyncTs = 0;
+    frameTime = 0;
+    frameDt = 1 / 60;
+    predictedDisplayTime = 0;
+    canvas = null;
+    styled = null;
+    metrics = null;
+    needsResize = true;
+    sessionState = null;
+
+    onVSync(vsyncTs, now) {
+      if (this.lastVsyncTs > 0) {
+        const dt = vsyncTs - this.lastVsyncTs;
+        if (dt > 250) {
+          this.vsyncDeltas.length = 0;
+          this.frameDt = this.periodMs / 1000;
+        } else {
+          this.frameDt = clamp(dt, 2, 100) / 1000;
+          if (dt >= 4.0 && dt <= 40.0) {
+            this.vsyncDeltas.push(dt);
+            if (this.vsyncDeltas.length > 24) this.vsyncDeltas.shift();
+            if (this.vsyncDeltas.length >= 6) {
+              const sorted = [...this.vsyncDeltas].sort((a, b) => a - b);
+              // 25th percentile resists isolated dropped frames (2*T) inflating periodMs.
+              const p25 = sorted[Math.floor(sorted.length * 0.25)];
+              this.periodMs += (p25 - this.periodMs) * 0.2;
+              const estHz = Math.round(1000 / this.periodMs);
+              for (const standard of [60, 72, 90, 120]) {
+                if (Math.abs(estHz - standard) <= 3 && this.sessionState) {
+                  this.sessionState.nominalFrameRate = standard;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      this.lastVsyncTs = vsyncTs;
+      this.frameTime = vsyncTs;
+
+      const lateness = Math.max(0, now - vsyncTs);
+      const framesAhead = Math.max(1, Math.ceil((lateness - 0.5) / this.periodMs));
+      const nextVsync = vsyncTs + framesAhead * this.periodMs;
+      this.predictedDisplayTime = settings.lead > 0
+        ? nextVsync + 0.5 * this.periodMs + settings.lead
+        : nextVsync;
+    }
 
     async begin() {
       this.listen();
@@ -345,7 +480,11 @@
         console.warn('[XREAL WebXR] Glasses unavailable:', reply.error);
       } else {
         if (typeof reply.e === 'number') currentEpoch = Math.max(currentEpoch, reply.e);
-        if (typeof reply.hz === 'number' && reply.hz > 0) this.refreshHz = reply.hz;
+        if (typeof reply.hz === 'number' && reply.hz > 0) {
+          this.refreshHz = reply.hz;
+          this.periodMs = 1000 / reply.hz;
+          this.frameDt = 1 / reply.hz;
+        }
         modelNominalFov = nominalFovForModel(reply.name);
         // Move the window *after* Full SBS re-enumeration and Quartz un-mirroring.
         await request('place', 'placed', 2000);
@@ -373,6 +512,7 @@
       if (reply.ok && device.stereoEnabled) await this.wideDisplay();
       if (this.cancelled) return;
 
+      this.needsResize = true;
       applyOptics();
       if (reply.ok) {
         if (currentEpoch > 0) pendingRecenterEpoch = currentEpoch + 1;
@@ -382,6 +522,7 @@
       lastHeadQuat = [0, 0, 0, 1];
       device.position.set(0, EYE_HEIGHT, 0);
       device.quaternion.set(0, 0, 0, 1);
+      internals(device, 'updateViews', iwerSymbols?.P_DEVICE)?.updateViews?.();
       document.documentElement.requestPointerLock?.()?.catch?.(() => {});
     }
 
@@ -438,10 +579,14 @@
 
       let wasFullscreen = !!document.fullscreenElement;
       document.addEventListener('fullscreenchange', () => {
+        this.needsResize = true;
         if (document.fullscreenElement) wasFullscreen = true;
         else if (wasFullscreen) this.stop();
       }, { signal });
-      addEventListener('resize', applyOptics, { signal });
+      addEventListener('resize', () => {
+        this.needsResize = true;
+        applyOptics();
+      }, { signal });
       addEventListener('blur', () => {
         this.keys.clear();
         this.edges.push(['trigger', 0], ['squeeze', 0]);
@@ -476,6 +621,8 @@
         else if (event.code === 'KeyR') this.recenter();
         else if (event.code === 'BracketLeft') this.adjustFov(-1);
         else if (event.code === 'BracketRight') this.adjustFov(1);
+        else if (event.code === 'Minus') this.adjustLead(-2);
+        else if (event.code === 'Equal') this.adjustLead(2);
         else return false;
       });
       on('keyup', (event) => {
@@ -501,21 +648,69 @@
       applyOptics();
       bridge.postMessage({ type: 'fov', value: settings.diagonalFov });
     }
+
+    adjustLead(step) {
+      settings.lead = clamp(settings.lead + step, 0, MAX_HORIZON_MS);
+      bridge.postMessage({ type: 'lead', value: settings.lead });
+    }
   }
 
-  function headRotation(look) {
+  function headRotation(look, targetDisplayTime) {
     if (!hasReceivedPose) return yawPitch(look.yaw, look.pitch);
     if (!pose || poseLost) return lastHeadQuat;
-    // Carry the last sample forward to roughly when this frame is visible.
+
     const now = performance.now();
     const staleMs = now - lastPoseReceivedAt;
     if (staleMs > 120) return lastHeadQuat;
-    let age = clamp(now - (pose.t + clockOffset) + settings.lead, 0, 80) / 1000;
-    if (staleMs > 50) age *= Math.exp(-(staleMs - 50) / 35);
-    const speed = Math.hypot(...pose.w);
+
+    const displayTime = targetDisplayTime > 0 ? targetDisplayTime : now + settings.lead;
+    let horizonMs = clamp(displayTime - (pose.t + clockOffset), 0, MAX_HORIZON_MS);
+    if (staleMs > 50) horizonMs *= Math.exp(-(staleMs - 50) / 35);
+    let h = horizonMs / 1000;
+
+    const [wx, wy, wz] = pose.w;
+    const speed = Math.hypot(wx, wy, wz);
     let q = pose.q;
-    if (speed >= 1e-6 && age > 0) {
-      q = multiply(q, axisAngle(...pose.w.map((v) => v / speed), speed * age));
+    if (speed >= 1e-5 && h > 0) {
+      const a = pose.a;
+      let tx = wx * h;
+      let ty = wy * h;
+      let tz = wz * h;
+      if (Array.isArray(a) && a.length === 3) {
+        const [ax, ay, az] = a;
+        const dot = wx * ax + wy * ay + wz * az;
+        if (dot < 0) {
+          // Brake extrapolation at the predicted stop apex so the view never rubber-bands backwards.
+          const ratio = (speed * speed) / (-dot * PREDICTION_TAU);
+          if (ratio < 1) {
+            h = Math.min(h, -PREDICTION_TAU * Math.log(1 - ratio));
+            tx = wx * h;
+            ty = wy * h;
+            tz = wz * h;
+          }
+        }
+        const decay = PREDICTION_TAU * (h - PREDICTION_TAU * (1 - Math.exp(-h / PREDICTION_TAU)));
+        let dax = ax * decay;
+        let day = ay * decay;
+        let daz = az * decay;
+        if (dot >= 0) {
+          const maxBoost = ACCEL_CAP_RATIO * speed * h;
+          const boostMag = Math.hypot(dax, day, daz);
+          if (boostMag > maxBoost && boostMag > 1e-9) {
+            const scale = maxBoost / boostMag;
+            dax *= scale;
+            day *= scale;
+            daz *= scale;
+          }
+        }
+        tx += dax;
+        ty += day;
+        tz += daz;
+      }
+      const angle = Math.hypot(tx, ty, tz);
+      if (angle >= 1e-7) {
+        q = multiply(q, axisAngle(tx / angle, ty / angle, tz / angle, angle));
+      }
     }
     if (localRecenterInverse && typeof pose.e === 'number' && pose.e < pendingRecenterEpoch) {
       q = multiply(localRecenterInverse, q);
@@ -524,50 +719,86 @@
     return q;
   }
 
-  function updateFrame(elapsed) {
+  function updateFrame(fallbackElapsed) {
     if (!active) return;
-    fitCanvas();
-    const { keys, look, aim, walked, edges } = active;
-    const q = headRotation(look);
+    if (active.needsResize || !active.canvas) fitCanvas();
 
-    const forward = rotate(q, [0, 0, -1]);
-    const heading = Math.atan2(-forward[0], -forward[2]);
+    const frameInternal = active.sessionState?.activeFrame
+      ? internals(active.sessionState.activeFrame, 'predictedDisplayTime', iwerSymbols?.P_FRAME)
+      : null;
+    if (frameInternal && active.predictedDisplayTime > 0) {
+      frameInternal.predictedDisplayTime = active.predictedDisplayTime;
+    }
+
+    const { keys, look, aim, walked, edges } = active;
+    const dt = active.frameTime > 0 ? active.frameDt : fallbackElapsed;
+    const q = headRotation(look, active.predictedDisplayTime);
+
     const strafe = keys.has('KeyD') - keys.has('KeyA');
     const advance = keys.has('KeyW') - keys.has('KeyS');
-    const step = 1.5 * elapsed;
-    walked[0] += (strafe * Math.cos(heading) - advance * Math.sin(heading)) * step;
-    walked[1] += (-strafe * Math.sin(heading) - advance * Math.cos(heading)) * step;
+    if (strafe !== 0 || advance !== 0) {
+      const forward = rotate(q, [0, 0, -1]);
+      const heading = Math.atan2(-forward[0], -forward[2]);
+      const step = 1.5 * dt;
+      walked[0] += (strafe * Math.cos(heading) - advance * Math.sin(heading)) * step;
+      walked[1] += (-strafe * Math.sin(heading) - advance * Math.cos(heading)) * step;
+    }
 
     // "p" is optional: real position in metres, once the helper can supply it.
-    const eyes = pose?.p ?? rotate(q, NECK_TO_EYES).map((v, i) => v - NECK_TO_EYES[i]);
-    const head = [eyes[0] + walked[0], eyes[1] + EYE_HEIGHT, eyes[2] + walked[1]];
-    device.position.set(...head);
-    device.quaternion.set(...q);
+    let headX = walked[0];
+    let headY = EYE_HEIGHT;
+    let headZ = walked[1];
+    if (pose?.p) {
+      headX += pose.p[0];
+      headY += pose.p[1];
+      headZ += pose.p[2];
+    } else {
+      const neck = rotate(q, NECK_TO_EYES);
+      headX += neck[0] - NECK_TO_EYES[0];
+      headY += neck[1] - NECK_TO_EYES[1];
+      headZ += neck[2] - NECK_TO_EYES[2];
+    }
+    device.position.set(headX, headY, headZ);
+    device.quaternion.set(q[0], q[1], q[2], q[3]);
 
     // A controller held low on the right, aimed at the pointer 3 m ahead.
     const hand = [0.12, -0.18, -0.25];
     const target = rotate(yawPitch(aim.yaw, aim.pitch), [0, 0, -3]);
     const offset = rotate(q, hand);
-    controller.position.set(...head.map((v, i) => v + offset[i]));
-    controller.quaternion.set(...multiply(q, pointAt(target.map((v, i) => v - hand[i]))));
+    controller.position.set(headX + offset[0], headY + offset[1], headZ + offset[2]);
+    const ray = pointAt([target[0] - hand[0], target[1] - hand[1], target[2] - hand[2]]);
+    const ctrlQuat = multiply(q, ray);
+    controller.quaternion.set(ctrlQuat[0], ctrlQuat[1], ctrlQuat[2], ctrlQuat[3]);
+
     // One change per button per frame, so a quick click is never lost.
-    const changed = new Set();
-    for (let i = 0; i < edges.length;) {
-      const [id, value] = edges[i];
-      if (changed.has(id)) { i++; continue; }
-      controller.updateButtonValue(id, value);
-      changed.add(id);
-      edges.splice(i, 1);
+    if (edges.length > 0) {
+      const changed = new Set();
+      for (let i = 0; i < edges.length;) {
+        const [id, value] = edges[i];
+        if (changed.has(id)) { i++; continue; }
+        controller.updateButtonValue(id, value);
+        changed.add(id);
+        edges.splice(i, 1);
+      }
     }
     controller.updateAxes('thumbstick', keys.has('ArrowRight') - keys.has('ArrowLeft'), keys.has('ArrowDown') - keys.has('ArrowUp'));
   }
 
-  /** IWER sizes the canvas once, but the display can change mid-session. */
+  /** Sizes the cached presentation canvas only when viewport metrics actually change. */
   function fitCanvas() {
-    const canvas = device.canvasContainer.querySelector('canvas');
-    if (!canvas || !(canvas.getContext('webgl2') || canvas.getContext('webgl'))) return;
-    const [width, height] = displaySize();
-    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
+    if (!active) return;
+    let canvas = active.canvas;
+    if (!canvas || canvas.parentElement !== device.canvasContainer) {
+      const candidate = device.canvasContainer.querySelector('canvas');
+      if (!candidate || !(candidate.getContext('webgl2') || candidate.getContext('webgl'))) return;
+      canvas = active.canvas = candidate;
+    }
+    const { pixelWidth, pixelHeight } = viewportMetrics();
+    active.needsResize = false;
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+    }
     if (active.styled !== canvas) {
       active.styled = canvas;
       const previous = canvas.style.cssText;

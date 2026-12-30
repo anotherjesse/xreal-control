@@ -47,6 +47,8 @@
   function onPage({ data }) {
     if (data?.type === 'fov' && data.value >= 20 && data.value <= 110) {
       chrome.storage.local.set({ diagonalFov: data.value });
+    } else if (data?.type === 'lead' && data.value >= 0 && data.value <= 85) {
+      chrome.storage.local.set({ lead: data.value });
     } else if (FROM_PAGE.has(data?.type)) {
       if (data.type === 'enter' || data.type === 'place') {
         if (!navigator.userActivation?.hasBeenActive) return;

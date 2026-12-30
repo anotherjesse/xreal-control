@@ -22,6 +22,7 @@ Reload pages that were already open. Run the install script again after changing
 | Arrow keys | Thumbstick |
 | R | Recenter |
 | [ and ] | Narrow or widen the field of view |
+| - and = | Decrease or increase motion prediction |
 | Esc | Leave |
 
 If the scene seems to swim as you turn your head, adjust the field of view until objects stay put. The right value depends on the screen size and distance set in the glasses. It is saved.
@@ -35,13 +36,13 @@ If the scene seems to swim as you turn your head, adjust the field of view until
 
 ## How it works
 
-`page.js` replaces `navigator.xr` with [IWER](https://github.com/meta-quest/immersive-web-emulation-runtime), loaded the first time a page asks for it. `content.js` relays messages to `background.js`, which starts `xreal` through native messaging for the length of one session. The helper reads the IMU at 1000 Hz and sends about 125 poses a second:
+`page.js` replaces `navigator.xr` with [IWER](https://github.com/meta-quest/immersive-web-emulation-runtime), loaded the first time a page asks for it. `content.js` relays control messages to `background.js` (which starts `xreal` through native messaging for the length of one session) and hands poses to `page.js` synchronously over a detached DOM node. The helper reads the IMU at 1000 Hz and sends about 250 poses a second:
 
 ```json
-{ "type": "pose", "t": 1234.5, "q": [0, 0, 0, 1], "w": [0, 0, 0] }
+{ "type": "pose", "e": 1, "seq": 42, "t": 1234.5, "s": 1235.1, "q": [0, 0, 0, 1], "w": [0, 0, 0], "a": [0, 0, 0] }
 ```
 
-`t` is milliseconds, `q` the rotation and `w` the angular velocity in radians per second, in WebXR axes. The page also accepts `p`, an eye position in metres relative to the starting point, for a future 6DoF source. The helper does not send it yet.
+`t` is the hardware-mapped sample time in milliseconds, `s` the host send time, `q` the rotation, `w` the angular velocity (rad/s) and `a` the angular acceleration (rad/s²), in WebXR axes. The page also accepts `p`, an eye position in metres relative to the starting point, for a future 6DoF source. The helper does not send it yet.
 
 ## Test
 
