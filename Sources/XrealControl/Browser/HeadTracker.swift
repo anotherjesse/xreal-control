@@ -76,7 +76,7 @@ struct HeadTracker: Sendable {
             angularVelocity = .zero
             angularAcceleration = .zero
             smoothedAcceleration = acceleration
-            if elapsed >= 0.25, (9.2...10.4).contains(rawStrength) {
+            if elapsed >= 0.25, gravityInWindow {
                 let expectedUp = orientation.inverse.act(Self.worldUp)
                 let correction = simd_cross(acceleration / rawStrength, expectedUp) * min(0.5, elapsed * 0.5)
                 let corrSpeed = simd_length(correction)
@@ -112,9 +112,10 @@ struct HeadTracker: Sendable {
         var rate = unbiasedGyro
         let filteredStrength = simd_length(filteredAccel)
         if gravityInWindow, filteredStrength > 1e-3 {
-            let gDeviation = (rawStrength - Self.standardGravity) / 0.45
+            let gDeviation = (filteredStrength - Self.standardGravity) / 0.60
+            let jerkRatio = (rawStrength - filteredStrength) / 0.45
             let turnRatio = simd_length(unbiasedGyro) / 0.6
-            let confidence = exp(-0.5 * gDeviation * gDeviation) / (1.0 + turnRatio * turnRatio)
+            let confidence = exp(-0.5 * (gDeviation * gDeviation + jerkRatio * jerkRatio)) / (1.0 + turnRatio * turnRatio)
             if confidence > 1e-3 {
                 let expectedUp = orientation.inverse.act(Self.worldUp)
                 rate += simd_cross(filteredAccel / filteredStrength, expectedUp) * (Self.tiltGain * confidence)

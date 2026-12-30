@@ -263,6 +263,21 @@ import Testing
         let restartedHost = baseHost + 25_000_000
         clock.observeBatch(newestSampleNs: restartedDevice, receivedAtHostNs: restartedHost)
         #expect(abs(clock.hostTimeMs(for: restartedDevice) - Double(restartedHost) / 1e6) < 0.05)
+
+        // +1% (+10,000 ppm) MEMS oscillator rate tolerance over 8 seconds + 400 ms transient TCP stall:
+        // affine clock filter must track true host time within < 1 ms instead of drifting 80 ms.
+        var driftedClock = SensorClock()
+        let dStart: UInt64 = 1_000_000_000
+        let hStart: UInt64 = 20_000_000_000
+        for step in 0...2_000 {
+            let dElapsedNs = UInt64(step) * 4_000_000 // 4 ms device ticks
+            let trueHostNs = hStart + UInt64((Double(dElapsedNs) * 1.01).rounded())
+            let stallNs: UInt64 = (step == 1_500) ? 400_000_000 : ((step % 5 == 0) ? 500_000 : 3_000_000)
+            driftedClock.observeBatch(newestSampleNs: dStart + dElapsedNs, receivedAtHostNs: trueHostNs + stallNs)
+        }
+        let finalDevice = dStart + 8_000_000_000
+        let finalTrueHostMs = Double(hStart) / 1e6 + 8_080.0 + 0.5
+        #expect(abs(driftedClock.hostTimeMs(for: finalDevice) - finalTrueHostMs) < 1.2)
     }
 
     @Test func estimatorSuppressesRestNoiseTracksRampsAndResistsCentripetalTilt() {
@@ -335,6 +350,14 @@ import Testing
                                   angularAcceleration: [1.5, -2.5, 0.0])
         let encoded = sample.encodedFrame(sentTimeMs: 1235.0)
         #expect(encoded.count < Int(PIPE_BUF))
+        let decodePipe = Pipe()
+        decodePipe.fileHandleForWriting.write(encoded)
+        try decodePipe.fileHandleForWriting.close()
+        let decoded = try #require(NativeMessage.read(from: decodePipe.fileHandleForReading))
+        #expect(decoded["type"] as? String == "pose")
+        #expect(decoded["seq"] as? Int == 99)
+        #expect((decoded["q"] as? [Double])?.count == 4)
+        #expect((decoded["a"] as? [Double])?.count == 3)
 
         let pipe = Pipe()
         _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETFL, O_NONBLOCK)

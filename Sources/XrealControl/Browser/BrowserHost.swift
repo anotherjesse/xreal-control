@@ -95,6 +95,7 @@ package enum BrowserHost {
             }
         }
         await display.restore()
+        output.flush()
         await refreshPanel()
         return 0
     }
@@ -186,12 +187,18 @@ struct PoseSnapshot: Sendable, Equatable {
     var angularAcceleration: SIMD3<Double>
 
     func encodedFrame(sentTimeMs: Double) -> Data {
-        func f(_ v: Double, decimals: Int) -> String {
-            v.isFinite ? String(format: "%.*f", decimals, v) : "0"
+        // Pure Swift Double interpolation uses stdlib Ryu formatting (always ASCII '.',
+        // locale-independent, and free of Objective-C String(format:) allocations).
+        func r(_ v: Double, scale: Double) -> Double {
+            guard v.isFinite, abs(v) >= 0.5 / scale else { return 0 }
+            return (v * scale).rounded() / scale
         }
-        let json = """
-        {"type":"pose","e":\(epoch),"seq":\(sequence),"t":\(f(sampleTimeMs, decimals: 3)),"s":\(f(sentTimeMs, decimals: 3)),"q":[\(f(rotation.x, decimals: 7)),\(f(rotation.y, decimals: 7)),\(f(rotation.z, decimals: 7)),\(f(rotation.w, decimals: 7))],"w":[\(f(angularVelocity.x, decimals: 5)),\(f(angularVelocity.y, decimals: 5)),\(f(angularVelocity.z, decimals: 5))],"a":[\(f(angularAcceleration.x, decimals: 4)),\(f(angularAcceleration.y, decimals: 4)),\(f(angularAcceleration.z, decimals: 4))]}
-        """
+        var json = String()
+        json.reserveCapacity(240)
+        json.append("{\"type\":\"pose\",\"e\":\(epoch),\"seq\":\(sequence),\"t\":\(r(sampleTimeMs, scale: 1_000)),\"s\":\(r(sentTimeMs, scale: 1_000)),")
+        json.append("\"q\":[\(r(rotation.x, scale: 10_000_000)),\(r(rotation.y, scale: 10_000_000)),\(r(rotation.z, scale: 10_000_000)),\(r(rotation.w, scale: 10_000_000))],")
+        json.append("\"w\":[\(r(angularVelocity.x, scale: 100_000)),\(r(angularVelocity.y, scale: 100_000)),\(r(angularVelocity.z, scale: 100_000))],")
+        json.append("\"a\":[\(r(angularAcceleration.x, scale: 10_000)),\(r(angularAcceleration.y, scale: 10_000)),\(r(angularAcceleration.z, scale: 10_000))]}")
         return NativeMessage.frame(Data(json.utf8))
     }
 }
@@ -524,9 +531,13 @@ final class MessageWriter: Sendable {
         state.withLock { $0.latestPose = nil }
     }
 
-    /// Waits for currently queued writes to finish (for deterministic tests).
-    func flushForTesting() {
+    /// Waits for currently queued writes to finish.
+    func flush() {
         queue.sync {}
+    }
+
+    func flushForTesting() {
+        flush()
     }
 
     private func drain() {

@@ -204,13 +204,17 @@ try {
   const brakedY = await motion.evaluate(() => window.livePose.q[1]);
   assert.ok(brakedY > 0 && brakedY < unbrakedY, `deceleration brake prevents overshoot and reversal (${brakedY} vs ${unbrakedY})`);
 
-  // 3. Depth-only updateRenderState must not re-assign canvas.width (no buffer wipe).
+  // 3. Depth-only updateRenderState must not re-assign canvas.width (no buffer wipe),
+  //    and a 350 ms main-thread freeze (e.g. shader compilation) must not corrupt clockOffset.
   await motion.evaluate(() => {
     window.resetCanvasWidthWrites();
     window.xrSession.updateRenderState({ depthNear: 0.25, depthFar: 250 });
+    const freezeUntil = performance.now() + 350;
+    while (performance.now() < freezeUntil) { /* simulate shader compile */ }
   });
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(await motion.evaluate(() => window.getCanvasWidthWrites()), 0, 'depth-only updateRenderState does not reset canvas width');
+  assert.ok(await motion.evaluate(() => window.livePose.q[1] > 0.005), 'prediction recovers cleanly after 350 ms main-thread stall');
 
   // 4. Recenter while stale epoch-6 packets are still arriving: instant local recenter
   //    must zero out the 30-deg offset without popping back on in-flight epoch-6 poses.

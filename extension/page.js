@@ -76,6 +76,7 @@
   let lastPoseReceivedAt = 0;
   let clockOffset = Infinity;
   let lastClockUpdateAt = 0;
+  let sustainedOffsetJumps = 0;
   let currentEpoch = 0;
   let pendingRecenterEpoch = 0;
   let localRecenterInverse = null;
@@ -99,9 +100,19 @@
     const now = performance.now();
     const sent = typeof data.s === 'number' ? data.s : data.t;
     const observedOffset = now - sent;
-    if (!Number.isFinite(clockOffset) || Math.abs(observedOffset - clockOffset) > 250) {
+    if (!Number.isFinite(clockOffset) || observedOffset <= clockOffset) {
       clockOffset = observedOffset;
+      sustainedOffsetJumps = 0;
+    } else if (observedOffset - clockOffset > 1000) {
+      // Only re-anchor upward after 10 consecutive shifted packets (e.g. system sleep/wake),
+      // never on a single packet delayed by a 300-800 ms WebGL shader-compile stall.
+      sustainedOffsetJumps += 1;
+      if (sustainedOffsetJumps >= 10) {
+        clockOffset = observedOffset;
+        sustainedOffsetJumps = 0;
+      }
     } else {
+      sustainedOffsetJumps = 0;
       const dtSec = Math.max(0, (now - lastClockUpdateAt) / 1000);
       // Time-based 50 ppm upward relaxation, independent of pose emission rate.
       clockOffset = Math.min(clockOffset + 0.05 * dtSec, observedOffset);
@@ -515,7 +526,12 @@
       this.needsResize = true;
       applyOptics();
       if (reply.ok) {
-        if (currentEpoch > 0) pendingRecenterEpoch = currentEpoch + 1;
+        if (pose && typeof pose.e === 'number') {
+          localRecenterInverse = invertQuat(pose.q);
+          pendingRecenterEpoch = (currentEpoch || pose.e) + 1;
+        } else if (currentEpoch > 0) {
+          pendingRecenterEpoch = currentEpoch + 1;
+        }
         bridge.postMessage({ type: 'recenter', id: nextRequestId++ });
       }
       // Seed clean identity viewer pose before the app creates its reference spaces.
@@ -543,6 +559,7 @@
     stop() {
       this.cancelled = true;
       if (this.session) this.session.end().catch(() => {});
+      else settleAllPending({ ok: false, error: 'Session cancelled.' });
     }
 
     end() {
@@ -560,6 +577,7 @@
       lastPoseReceivedAt = 0;
       clockOffset = Infinity;
       lastClockUpdateAt = 0;
+      sustainedOffsetJumps = 0;
       currentEpoch = 0;
       pendingRecenterEpoch = 0;
       localRecenterInverse = null;
@@ -633,7 +651,7 @@
 
     recenter() {
       if (pose && typeof pose.e === 'number') {
-        localRecenterInverse = invertQuat(lastHeadQuat);
+        localRecenterInverse = invertQuat(pose.q);
         pendingRecenterEpoch = (currentEpoch || pose.e) + 1;
       }
       bridge.postMessage({ type: 'recenter', id: nextRequestId++ });

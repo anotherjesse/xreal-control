@@ -8,28 +8,31 @@ struct IMUSample: Equatable, Sendable {
 }
 
 /// Maps hardware IMU timestamps onto the host monotonic clock (`DispatchTime`)
-/// using a sliding lower-envelope filter so USB/TCP burst delays do not shift
-/// reported measurement times.
+/// using an affine (`rate * d + offset`) sliding lower-envelope filter so
+/// USB/TCP burst delays, transient stalls, and MEMS oscillator rate tolerances
+/// (up to ±3%) never shift reported measurement times.
 struct SensorClock: Sendable {
     private struct Bucket: Sendable {
         var deviceMs: Double
-        var minOffsetMs: Double
+        var minHostMs: Double
     }
 
     private var anchorDeviceNs: UInt64?
     private var anchorHostNs: UInt64 = 0
     private var lastDeviceNs: UInt64 = 0
     private var lastDeviceMs: Double = 0
-    private var lastHostMs: Double = 0
+    private var rate: Double = 1.0
     private var offsetMs: Double = 0
     private var buckets: [Bucket] = []
 
-    /// Drift allowance across the 5 s lower-envelope window (50 ppm = 0.05 ms/s).
-    private static let maxDriftRate = 0.00005
-    /// Maximum upward slew rate when queue minima rise (0.25 ms/s).
-    private static let upwardSlewRate = 0.00025
+    /// Residual drift allowance across the 6 s lower-envelope window (0.15 ms/s).
+    private static let residualDriftRate = 0.00015
+    /// Maximum upward intercept slew rate when queue minima genuinely rise (1.0 ms/s).
+    private static let upwardSlewRate = 0.001
     private static let bucketSpanMs = 250.0
-    private static let windowSpanMs = 5_000.0
+    private static let windowSpanMs = 6_000.0
+    private static let minRate = 0.97
+    private static let maxRate = 1.03
 
     mutating func reset() {
         anchorDeviceNs = nil
@@ -43,40 +46,71 @@ struct SensorClock: Sendable {
             startEpoch(deviceNs: newestSampleNs, hostNs: receivedAtHostNs)
             return
         }
-        // Reset on backward hardware clock jump (>= 5 ms) or large host/device divergence.
+        // Reset on backward hardware clock jump (>= 5 ms), ignore tiny out-of-order.
         if newestSampleNs < lastDeviceNs {
             if lastDeviceNs - newestSampleNs >= 5_000_000 {
                 startEpoch(deviceNs: newestSampleNs, hostNs: receivedAtHostNs)
             }
             return
         }
+
         let deviceMs = Double(newestSampleNs - baseDevice) / 1e6
-        let hostMs = Double(receivedAtHostNs >= anchorHostNs ? receivedAtHostNs - anchorHostNs : 0) / 1e6
+        let hostMs = Double(Int64(bitPattern: receivedAtHostNs &- anchorHostNs)) / 1e6
         let deltaDevice = deviceMs - lastDeviceMs
-        let deltaHost = hostMs - lastHostMs
-        if abs(deltaHost - deltaDevice) > 250.0 || deltaDevice < 0 {
+        // Reset only after a multi-second stream drop (> 2.5 s), never on a transient TCP burst stall.
+        if deltaDevice > 2_500.0 {
             startEpoch(deviceNs: newestSampleNs, hostNs: receivedAtHostNs)
             return
         }
 
-        let observedOffset = hostMs - deviceMs
         if let last = buckets.last, deviceMs - last.deviceMs < Self.bucketSpanMs {
-            buckets[buckets.count - 1].minOffsetMs = min(last.minOffsetMs, observedOffset)
+            if hostMs < last.minHostMs {
+                buckets[buckets.count - 1] = Bucket(deviceMs: deviceMs, minHostMs: hostMs)
+            }
         } else {
-            buckets.append(Bucket(deviceMs: deviceMs, minOffsetMs: observedOffset))
+            buckets.append(Bucket(deviceMs: deviceMs, minHostMs: hostMs))
             while let first = buckets.first, deviceMs - first.deviceMs > Self.windowSpanMs, buckets.count > 1 {
                 buckets.removeFirst()
             }
         }
 
-        var target = observedOffset
-        for bucket in buckets {
-            let age = max(0, deviceMs - bucket.deviceMs)
-            target = min(target, bucket.minOffsetMs + age * Self.maxDriftRate)
+        // Estimate relative oscillator rate across bucket minima once >= 750 ms of history exists.
+        if buckets.count >= 4, let first = buckets.first, let last = buckets.last,
+           last.deviceMs - first.deviceMs >= 750.0 {
+            let n = Double(buckets.count)
+            var dMean = 0.0
+            var hMean = 0.0
+            for b in buckets {
+                dMean += b.deviceMs
+                hMean += b.minHostMs
+            }
+            dMean /= n
+            hMean /= n
+            var denom = 0.0
+            var numer = 0.0
+            for b in buckets {
+                let dd = b.deviceMs - dMean
+                denom += dd * dd
+                numer += dd * (b.minHostMs - hMean)
+            }
+            if denom > 1.0 {
+                let rawSlope = min(Self.maxRate, max(Self.minRate, numer / denom))
+                let oldPredicted = rate * deviceMs + offsetMs
+                rate += (rawSlope - rate) * 0.2
+                // Keep current mapped time continuous when rate refines.
+                offsetMs = oldPredicted - rate * deviceMs
+            }
         }
 
-        if target <= offsetMs || deviceMs < 500.0 {
-            // A smaller offset means less queueing delay than previously seen.
+        let observedResidual = hostMs - rate * deviceMs
+        var target = observedResidual
+        for bucket in buckets {
+            let bucketResidual = bucket.minHostMs - rate * bucket.deviceMs
+            let age = max(0, deviceMs - bucket.deviceMs)
+            target = min(target, bucketResidual + age * Self.residualDriftRate)
+        }
+
+        if target <= offsetMs || deviceMs < 400.0 {
             offsetMs = target
         } else {
             let maxStep = max(0, deltaDevice) * Self.upwardSlewRate
@@ -85,7 +119,6 @@ struct SensorClock: Sendable {
 
         lastDeviceNs = newestSampleNs
         lastDeviceMs = deviceMs
-        lastHostMs = hostMs
     }
 
     /// Converts a hardware `sample.timeNs` into host `DispatchTime` milliseconds.
@@ -93,7 +126,7 @@ struct SensorClock: Sendable {
         guard let baseDevice = anchorDeviceNs else { return 0 }
         let signedDeltaNs = Int64(bitPattern: sampleTimeNs &- baseDevice)
         let deviceMs = Double(signedDeltaNs) / 1e6
-        return Double(anchorHostNs) / 1e6 + deviceMs + offsetMs
+        return Double(anchorHostNs) / 1e6 + rate * deviceMs + offsetMs
     }
 
     private mutating func startEpoch(deviceNs: UInt64, hostNs: UInt64) {
@@ -101,10 +134,10 @@ struct SensorClock: Sendable {
         anchorHostNs = hostNs
         lastDeviceNs = deviceNs
         lastDeviceMs = 0
-        lastHostMs = 0
+        rate = 1.0
         offsetMs = 0
         buckets.removeAll(keepingCapacity: true)
-        buckets.append(Bucket(deviceMs: 0, minOffsetMs: 0))
+        buckets.append(Bucket(deviceMs: 0, minHostMs: 0))
     }
 }
 
@@ -130,7 +163,7 @@ struct IMUParser {
 
     private static func sample(_ report: ArraySlice<UInt8>) -> IMUSample? {
         guard report.count == 128 else { return nil }
-        return report.withUnsafeBytes { bytes in
+        return report.withUnsafeBytes { bytes -> IMUSample? in
             guard UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 0x18, as: UInt32.self)) == 0x0b else { return nil }
             func value(_ offset: Int) -> Double {
                 Double(Float(bitPattern: UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))))
