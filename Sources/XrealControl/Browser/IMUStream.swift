@@ -1,10 +1,111 @@
 import Darwin
 import Foundation
 
-struct IMUSample: Equatable {
+struct IMUSample: Equatable, Sendable {
     var timeNs: UInt64
     var gyro: SIMD3<Double>
     var acceleration: SIMD3<Double>
+}
+
+/// Maps hardware IMU timestamps onto the host monotonic clock (`DispatchTime`)
+/// using a sliding lower-envelope filter so USB/TCP burst delays do not shift
+/// reported measurement times.
+struct SensorClock: Sendable {
+    private struct Bucket: Sendable {
+        var deviceMs: Double
+        var minOffsetMs: Double
+    }
+
+    private var anchorDeviceNs: UInt64?
+    private var anchorHostNs: UInt64 = 0
+    private var lastDeviceNs: UInt64 = 0
+    private var lastDeviceMs: Double = 0
+    private var lastHostMs: Double = 0
+    private var offsetMs: Double = 0
+    private var buckets: [Bucket] = []
+
+    /// Drift allowance across the 5 s lower-envelope window (50 ppm = 0.05 ms/s).
+    private static let maxDriftRate = 0.00005
+    /// Maximum upward slew rate when queue minima rise (0.25 ms/s).
+    private static let upwardSlewRate = 0.00025
+    private static let bucketSpanMs = 250.0
+    private static let windowSpanMs = 5_000.0
+
+    mutating func reset() {
+        anchorDeviceNs = nil
+        buckets.removeAll(keepingCapacity: true)
+    }
+
+    /// Updates the lower-envelope clock model using the newest sample in a
+    /// `recv()` batch paired with the immediate host `recv()` completion time.
+    mutating func observeBatch(newestSampleNs: UInt64, receivedAtHostNs: UInt64) {
+        guard let baseDevice = anchorDeviceNs else {
+            startEpoch(deviceNs: newestSampleNs, hostNs: receivedAtHostNs)
+            return
+        }
+        // Reset on backward hardware clock jump (>= 5 ms) or large host/device divergence.
+        if newestSampleNs < lastDeviceNs {
+            if lastDeviceNs - newestSampleNs >= 5_000_000 {
+                startEpoch(deviceNs: newestSampleNs, hostNs: receivedAtHostNs)
+            }
+            return
+        }
+        let deviceMs = Double(newestSampleNs - baseDevice) / 1e6
+        let hostMs = Double(receivedAtHostNs >= anchorHostNs ? receivedAtHostNs - anchorHostNs : 0) / 1e6
+        let deltaDevice = deviceMs - lastDeviceMs
+        let deltaHost = hostMs - lastHostMs
+        if abs(deltaHost - deltaDevice) > 250.0 || deltaDevice < 0 {
+            startEpoch(deviceNs: newestSampleNs, hostNs: receivedAtHostNs)
+            return
+        }
+
+        let observedOffset = hostMs - deviceMs
+        if let last = buckets.last, deviceMs - last.deviceMs < Self.bucketSpanMs {
+            buckets[buckets.count - 1].minOffsetMs = min(last.minOffsetMs, observedOffset)
+        } else {
+            buckets.append(Bucket(deviceMs: deviceMs, minOffsetMs: observedOffset))
+            while let first = buckets.first, deviceMs - first.deviceMs > Self.windowSpanMs, buckets.count > 1 {
+                buckets.removeFirst()
+            }
+        }
+
+        var target = observedOffset
+        for bucket in buckets {
+            let age = max(0, deviceMs - bucket.deviceMs)
+            target = min(target, bucket.minOffsetMs + age * Self.maxDriftRate)
+        }
+
+        if target <= offsetMs || deviceMs < 500.0 {
+            // A smaller offset means less queueing delay than previously seen.
+            offsetMs = target
+        } else {
+            let maxStep = max(0, deltaDevice) * Self.upwardSlewRate
+            offsetMs = min(target, offsetMs + maxStep)
+        }
+
+        lastDeviceNs = newestSampleNs
+        lastDeviceMs = deviceMs
+        lastHostMs = hostMs
+    }
+
+    /// Converts a hardware `sample.timeNs` into host `DispatchTime` milliseconds.
+    func hostTimeMs(for sampleTimeNs: UInt64) -> Double {
+        guard let baseDevice = anchorDeviceNs else { return 0 }
+        let signedDeltaNs = Int64(bitPattern: sampleTimeNs &- baseDevice)
+        let deviceMs = Double(signedDeltaNs) / 1e6
+        return Double(anchorHostNs) / 1e6 + deviceMs + offsetMs
+    }
+
+    private mutating func startEpoch(deviceNs: UInt64, hostNs: UInt64) {
+        anchorDeviceNs = deviceNs
+        anchorHostNs = hostNs
+        lastDeviceNs = deviceNs
+        lastDeviceMs = 0
+        lastHostMs = 0
+        offsetMs = 0
+        buckets.removeAll(keepingCapacity: true)
+        buckets.append(Bucket(deviceMs: 0, minOffsetMs: 0))
+    }
 }
 
 /// Splits the byte stream on TCP port 52998 into inertial reports.
@@ -23,7 +124,7 @@ struct IMUParser {
             if let sample = Self.sample(buffer[(start + 6)..<(start + 6 + length)]) { samples.append(sample) }
             start += 6 + length
         }
-        buffer.removeFirst(start)
+        if start > 0 { buffer.removeFirst(start) }
         return samples
     }
 
@@ -45,8 +146,7 @@ struct IMUParser {
 
 enum IMUStream {
     /// Reads until the connection fails or goes quiet. Blocks its thread.
-    static func read(_ receive: ([IMUSample]) -> Void) {
-        guard TCPChannel.hasGlassesInterface() else { return }
+    static func read(_ receive: ([IMUSample], UInt64) -> Void) {
         let descriptor = socket(AF_INET, SOCK_STREAM, 0)
         guard descriptor >= 0 else { return }
         defer { close(descriptor) }
@@ -73,7 +173,9 @@ enum IMUStream {
             let count = recv(descriptor, &bytes, bytes.count, 0)
             if count < 0, errno == EINTR { continue }
             guard count > 0 else { return }
-            receive(parser.consume(bytes[..<count]))
+            let receivedAtNs = DispatchTime.now().uptimeNanoseconds
+            let samples = parser.consume(bytes[..<count])
+            if !samples.isEmpty { receive(samples, receivedAtNs) }
         }
     }
 }

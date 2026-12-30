@@ -125,4 +125,118 @@ import Testing
         #expect(await client.state.mode == .anchor)
         #expect(await client.writes.suffix(2) == [.inputMode(.normal), .mode(.anchor)])
     }
+
+    @Test func sensorClockStripsUsbBurstDelaysAndResetsOnBackwardJumps() {
+        var clock = SensorClock()
+        let baseDevice: UInt64 = 10_000_000_000
+        let baseHost: UInt64 = 50_000_000_000
+
+        // Establish baseline with ~1 ms minimum transport delay.
+        clock.observeBatch(newestSampleNs: baseDevice, receivedAtHostNs: baseHost + 1_000_000)
+        clock.observeBatch(newestSampleNs: baseDevice + 4_000_000, receivedAtHostNs: baseHost + 5_000_000)
+
+        // Next 8 samples sit in USB-NCM / TCP for an extra 7 ms burst delay.
+        let delayedSample = baseDevice + 12_000_000
+        clock.observeBatch(newestSampleNs: delayedSample, receivedAtHostNs: baseHost + 20_000_000)
+        let mappedMs = clock.hostTimeMs(for: delayedSample)
+        let expectedMs = Double(baseHost + 13_000_000) / 1e6
+        #expect(abs(mappedMs - expectedMs) < 0.05)
+
+        // Sub-second backward clock restart (e.g. 200 ms back) re-anchors immediately.
+        let restartedDevice = delayedSample - 200_000_000
+        let restartedHost = baseHost + 25_000_000
+        clock.observeBatch(newestSampleNs: restartedDevice, receivedAtHostNs: restartedHost)
+        #expect(abs(clock.hostTimeMs(for: restartedDevice) - Double(restartedHost) / 1e6) < 0.05)
+    }
+
+    @Test func estimatorSuppressesRestNoiseTracksRampsAndResistsCentripetalTilt() {
+        var tracker = HeadTracker()
+        var now: UInt64 = 1_000_000
+
+        // Stationary noisy samples: acceleration stays gated near zero and velocity noise is halved.
+        for i in 0..<40 {
+            now += 1_000_000
+            let noise = (i.isMultiple(of: 2) ? 1.0 : -1.0) * 0.012
+            tracker.update(timeNs: now, gyro: [0, -noise, 0], acceleration: [0, -9.80665, 0])
+        }
+        #expect(simd_length(tracker.angularVelocity) < 0.002)
+        #expect(simd_length(tracker.angularAcceleration) < 0.005)
+
+        // Constant angular acceleration ramp around +Y: 20 rad/s^2 for 40 ms (0 -> 0.8 rad/s).
+        for step in 1...40 {
+            now += 1_000_000
+            let w = 20.0 * Double(step) * 0.001
+            tracker.update(timeNs: now, gyro: [0, -w, 0], acceleration: [0, -9.80665, 0])
+        }
+        #expect(abs(tracker.angularVelocity.y - 0.8) < 0.04)
+        #expect(abs(tracker.angularAcceleration.y - 20.0) < 2.5)
+
+        // Fast 240 deg/s yaw turn for 0.35 s with 1.6 m/s^2 lateral centripetal acceleration:
+        // horizon tilt must stay under 0.25 degrees.
+        var turnTracker = HeadTracker()
+        turnTracker.update(timeNs: 1_000_000, gyro: .zero, acceleration: [0, -9.80665, 0])
+        let yawRate = 240.0 * .pi / 180.0
+        var truth = level
+        var t: UInt64 = 1_000_000
+        for _ in 0..<350 {
+            t += 1_000_000
+            truth = truth * simd_quatd(angle: yawRate * 0.001, axis: [0, 1, 0])
+            let up = truth.inverse.act([0, 9.80665, 0])
+            let bodyAccel = SIMD3<Double>(up.x + 1.6, -up.y, -(up.z - 0.8))
+            turnTracker.update(timeNs: t, gyro: [0, -yawRate, 0], acceleration: bodyAccel)
+        }
+        let forward = turnTracker.rotation.act([0, 0, -1])
+        #expect(abs(forward.y) < 0.005)
+
+        // Sub-second backward clock jump (300 ms) must not freeze subsequent updates.
+        let beforeJump = turnTracker.rotation
+        let rejectedJump = turnTracker.update(timeNs: t - 300_000_000, gyro: [0, -1.0, 0], acceleration: [0, -9.80665, 0])
+        let acceptedNext = turnTracker.update(timeNs: t - 299_000_000, gyro: [0, -2.0, 0], acceleration: [0, -9.80665, 0])
+        #expect(!rejectedJump && acceptedNext)
+        #expect(angle(turnTracker.rotation, beforeJump) > 0.05)
+
+        // TrackingState emits at ~250 Hz by hardware sample time without modulo remainder skips.
+        var streamState = TrackingState()
+        var emitted: [PoseSnapshot] = []
+        // Simulate 6-sample TCP bursts (which used to emit every 12 samples instead of 4/8).
+        for chunk in 0..<4 {
+            let batch = (0..<6).map { i in
+                IMUSample(timeNs: UInt64((chunk * 6 + i + 1) * 1_000_000), gyro: [0, -0.5, 0], acceleration: [0, -9.8, 0])
+            }
+            if let snap = streamState.ingest(samples: batch, receivedAtNs: UInt64((chunk + 1) * 6_000_000 + 500_000)) {
+                emitted.append(snap)
+            }
+        }
+        #expect(emitted.count == 4)
+        #expect(emitted.allSatisfy { $0.epoch == 1 })
+        let nextEpoch = streamState.recenter()
+        #expect(nextEpoch == 2)
+    }
+
+    @Test func writerCoalescesPosesStaysUnderPipeBufAndNeverBlocksOnFullPipe() throws {
+        let sample = PoseSnapshot(epoch: 2, sequence: 99, sampleTimeMs: 1234.567,
+                                  rotation: [0, 0, 0, 1], angularVelocity: [0.1, -0.2, 0.3],
+                                  angularAcceleration: [1.5, -2.5, 0.0])
+        let encoded = sample.encodedFrame(sentTimeMs: 1235.0)
+        #expect(encoded.count < Int(PIPE_BUF))
+
+        let pipe = Pipe()
+        _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETFL, O_NONBLOCK)
+        // Fill the OS pipe buffer completely so POLLOUT is false.
+        let chunk = Data(repeating: 0x41, count: 4096)
+        while Darwin.write(pipe.fileHandleForWriting.fileDescriptor, (chunk as NSData).bytes, chunk.count) > 0 {}
+
+        let writer = MessageWriter(descriptor: pipe.fileHandleForWriting.fileDescriptor)
+        let start = DispatchTime.now().uptimeNanoseconds
+        for seq in 1...50 {
+            var p = sample
+            p.sequence = UInt64(seq)
+            writer.sendPose(p)
+        }
+        writer.flushForTesting()
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        #expect(elapsedMs < 150)
+        try? pipe.fileHandleForReading.close()
+        try? pipe.fileHandleForWriting.close()
+    }
 }
