@@ -12,9 +12,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const extension = join(here, '../../extension');
 const profile = mkdtempSync(join(tmpdir(), 'xreal-webxr-'));
 const log = join(profile, 'host.log');
+const scenarioFile = join(profile, 'scenario.json');
 writeFileSync(log, '');
 const launcher = join(profile, 'host.sh');
-writeFileSync(launcher, `#!/bin/sh\nexec "${process.execPath}" "${join(here, 'fake-host.mjs')}" "${log}"\n`);
+writeFileSync(launcher, `#!/bin/sh\nexec "${process.execPath}" "${join(here, 'fake-host.mjs')}" "${log}" "${scenarioFile}"\n`);
 chmodSync(launcher, 0o755);
 mkdirSync(join(profile, 'NativeMessagingHosts'));
 writeFileSync(join(profile, 'NativeMessagingHosts/local.xreal.control.json'), JSON.stringify({
@@ -133,6 +134,120 @@ try {
   await until(() => ar.evaluate((n) => window.ended && frames_.inline > n && views === 1, paused), 'the preview resumes');
   assert.deepEqual(await ar.evaluate(() => { const c = document.querySelector('canvas'); return [c.parentElement === document.body, c.width]; }), [true, 300]);
   await ar.close();
+
+  // Dynamic prediction, deceleration braking, tracking-loss hold, recenter
+  // epoch protection, depth-only updateRenderState, concurrent requestSession
+  // rejection, and private cross-world pose delivery.
+  const setScenario = (obj) => writeFileSync(scenarioFile, obj ? JSON.stringify(obj) : '');
+  const motion = await context.newPage();
+  motion.on('pageerror', (e) => problems.push(e.message));
+  await motion.goto(url + 'inline.html');
+
+  // Spy for leaked pose events on document/window and test concurrent requestSession.
+  await motion.evaluate(() => {
+    window.leakedPoses = 0;
+    for (const target of [window, document]) {
+      for (const evt of ['p', 'message', 'xreal-webxr:pose', 'xreal-webxr:port']) {
+        target.addEventListener(evt, (e) => {
+          if (e?.data?.type === 'pose' || e?.relatedTarget) window.leakedPoses++;
+        }, true);
+      }
+    }
+    const btn = document.getElementById('enter');
+    btn.onclick = async () => {
+      const p1 = navigator.xr.requestSession('immersive-ar');
+      const p2 = navigator.xr.requestSession('immersive-ar').then(() => 'unexpected', (err) => err.name);
+      window.concurrentSecond = await p2;
+      const session = (window.xrSession = await p1);
+      const canvas = document.querySelector('canvas');
+      const gl = canvas.getContext('webgl2');
+      session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+      const space = await session.requestReferenceSpace('local');
+      let widthWrites = 0;
+      const origDesc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'width');
+      Object.defineProperty(canvas, 'width', {
+        get() { return origDesc.get.call(this); },
+        set(v) { widthWrites++; return origDesc.set.call(this, v); },
+        configurable: true,
+      });
+      window.getCanvasWidthWrites = () => widthWrites;
+      window.resetCanvasWidthWrites = () => { widthWrites = 0; };
+      session.requestAnimationFrame(function loop(time, frame) {
+        session.requestAnimationFrame(loop);
+        const vp = frame.getViewerPose(space);
+        if (vp) {
+          const o = vp.transform.orientation;
+          window.livePose = {
+            q: [o.x, o.y, o.z, o.w],
+            time,
+            predicted: frame.predictedDisplayTime,
+          };
+        }
+      });
+    };
+  });
+
+  // 1. Constant yaw velocity (2 rad/s) + 12 ms simulated USB burst delay (`t = s - 12`):
+  //    predicted orientation must extrapolate forward significantly past q=[0,0,0,1].
+  setScenario({ minEpoch: 5, q: [0, 0, 0, 1], w: [0, 2.0, 0], a: [0, 0, 0], usbDelayMs: 12, hz: 120 });
+  await motion.click('#enter', { timeout: 3000 });
+  await until(() => motion.evaluate(() => window.livePose?.q[1] > 0.03), 'nonzero gyro + USB delay extrapolates forward');
+  assert.equal(await motion.evaluate(() => window.concurrentSecond), 'InvalidStateError', 'concurrent immersive requestSession is rejected');
+  const unbrakedY = await motion.evaluate(() => window.livePose.q[1]);
+  const timing = await motion.evaluate(() => ({ time: window.livePose.time, predicted: window.livePose.predicted }));
+  assert.ok(timing.predicted > timing.time, 'predictedDisplayTime leads VSync frame timestamp');
+
+  // 2. Strong deceleration (`a = -120 rad/s^2` against `w = +2 rad/s`):
+  //    brake must reduce forward angle compared to unbraked AND never reverse (< 0).
+  setScenario({ minEpoch: 5, q: [0, 0, 0, 1], w: [0, 2.0, 0], a: [0, -120.0, 0], usbDelayMs: 12, hz: 120 });
+  await until(() => motion.evaluate((prev) => window.livePose.q[1] > 0.005 && window.livePose.q[1] < prev * 0.75, unbrakedY), 'deceleration brake engages on live stream');
+  const brakedY = await motion.evaluate(() => window.livePose.q[1]);
+  assert.ok(brakedY > 0 && brakedY < unbrakedY, `deceleration brake prevents overshoot and reversal (${brakedY} vs ${unbrakedY})`);
+
+  // 3. Depth-only updateRenderState must not re-assign canvas.width (no buffer wipe).
+  await motion.evaluate(() => {
+    window.resetCanvasWidthWrites();
+    window.xrSession.updateRenderState({ depthNear: 0.25, depthFar: 250 });
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(await motion.evaluate(() => window.getCanvasWidthWrites()), 0, 'depth-only updateRenderState does not reset canvas width');
+
+  // 4. Recenter while stale epoch-6 packets are still arriving: instant local recenter
+  //    must zero out the 30-deg offset without popping back on in-flight epoch-6 poses.
+  setScenario({
+    forceEpoch: 6,
+    q: [0, Math.sin(Math.PI / 12), 0, Math.cos(Math.PI / 12)],
+    w: [0, 0, 0],
+    a: [0, 0, 0],
+    holdStaleEpochOnRecenter: true,
+  });
+  await until(() => motion.evaluate(() => Math.abs(window.livePose.q[1] - Math.sin(Math.PI / 12)) < 0.015), '30-deg pose active');
+  await motion.keyboard.press('KeyR');
+  await until(() => motion.evaluate(() => Math.abs(window.livePose.q[1]) < 0.015), 'instant local recenter zeroes stale-epoch poses');
+  // Now host advances to epoch 7 with recentered identity pose: stays seamlessly at 0.
+  setScenario({ minEpoch: 7, q: [0, 0, 0, 1], w: [0, 0, 0], a: [0, 0, 0] });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(await motion.evaluate(() => Math.abs(window.livePose.q[1]) < 0.015), 'new recenter epoch lands without pop');
+
+  // 5. Tracking loss (`lost`) holds the last head orientation even when moving mouse.
+  setScenario({ minEpoch: 7, q: [0, Math.sin(Math.PI / 10), 0, Math.cos(Math.PI / 10)], w: [0, 0, 0], a: [0, 0, 0] });
+  await until(() => motion.evaluate(() => Math.abs(window.livePose.q[1] - Math.sin(Math.PI / 10)) < 0.015), 'turned before loss');
+  setScenario({ lost: true });
+  await new Promise((r) => setTimeout(r, 60));
+  await motion.mouse.move(100, 100);
+  await motion.mouse.move(260, 180);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(
+    await motion.evaluate(() => Math.abs(window.livePose.q[1] - Math.sin(Math.PI / 10)) < 0.015),
+    'tracking loss holds last head orientation instead of snapping to mouse origin'
+  );
+
+  // 6. Zero poses leaked to page event listeners on window/document.
+  assert.equal(await motion.evaluate(() => window.leakedPoses), 0, 'poses are invisible to page listeners');
+
+  await motion.keyboard.press('Escape');
+  await motion.close();
+  setScenario(null);
   console.log('PASS');
 } finally {
   if (problems.length) console.log('page messages:', problems);
