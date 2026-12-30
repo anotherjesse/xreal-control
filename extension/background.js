@@ -41,9 +41,16 @@ class Session {
     this.windowId = port.sender?.tab?.windowId;
     this.queue = Promise.resolve();
     port.onMessage.addListener((message) => {
-      if (message.type === 'place') this.queue = this.queue.then(() => this.place());
-      else if (message.type === 'exit') this.end();
-      else if (message.type === 'enter' || message.type === 'recenter') this.native?.postMessage({ type: message.type });
+      if (this.ending) return;
+      if (message.type === 'place') {
+        this.queue = this.queue.then(() => this.place(message.id, !!message.fullscreen));
+      } else if (message.type === 'exit') {
+        this.end();
+      } else if (message.type === 'enter') {
+        this.native?.postMessage({ type: 'enter', id: message.id, stereo: message.stereo !== false });
+      } else if (message.type === 'recenter') {
+        this.native?.postMessage({ type: 'recenter', id: message.id });
+      }
     });
     port.onDisconnect.addListener(() => { this.port = null; this.end(); });
     this.native = chrome.runtime.connectNative(HOST);
@@ -58,25 +65,42 @@ class Session {
     });
   }
 
-  // When the desktop is extended, fullscreen must open on the glasses.
-  async place() {
+  // Moves the browser window onto the glasses after Full SBS re-enumeration.
+  async place(id, wantFullscreen) {
+    if (this.ending || session !== this) return;
     try {
       const displays = await chrome.system.display.getInfo();
-      const glasses = displays.find((d) => /xreal|nreal/i.test(d.name));
-      const win = await chrome.windows.get(this.windowId);
-      if (glasses && displays.length > 1 && win.state !== 'fullscreen') {
-        const { left, top, width, height } = glasses.workArea;
+      const glasses = displays.find((d) => /xreal|nreal/i.test(d.name))
+        ?? (displays.length > 1
+          ? displays.find((d) => !d.isPrimary && d.bounds.width / Math.max(1, d.bounds.height) > 2.5)
+          : null);
+      const win = this.windowId != null ? await chrome.windows.get(this.windowId) : null;
+      if (glasses && win && displays.length > 1) {
+        const { left, top, width, height } = glasses.workArea ?? glasses.bounds;
         const inside = win.left >= left && win.left < left + width && win.top >= top && win.top < top + height;
         if (!inside) {
-          this.previousWindow = { left: win.left, top: win.top, width: win.width, height: win.height, state: win.state };
+          this.previousWindow ??= {
+            left: win.left, top: win.top, width: win.width, height: win.height, state: win.state,
+          };
           if (win.state !== 'normal') await chrome.windows.update(this.windowId, { state: 'normal' });
           await chrome.windows.update(this.windowId, { left, top, width, height });
         }
+        if (wantFullscreen) {
+          this.previousWindow ??= {
+            left: win.left, top: win.top, width: win.width, height: win.height, state: win.state,
+          };
+          await chrome.windows.update(this.windowId, { state: 'fullscreen' });
+        }
+      } else if (win && wantFullscreen && win.state !== 'fullscreen') {
+        this.previousWindow ??= {
+          left: win.left, top: win.top, width: win.width, height: win.height, state: win.state,
+        };
+        await chrome.windows.update(this.windowId, { state: 'fullscreen' });
       }
     } catch (error) {
       console.warn('Could not move the window to the glasses', error);
     }
-    this.port?.postMessage({ type: 'placed' });
+    if (!this.ending) this.port?.postMessage({ type: 'placed', id });
   }
 
   end() {
@@ -85,7 +109,7 @@ class Session {
     if (!this.native) return void this.finish();
     // The helper answers once 2D mode is back. Closing the pipe also restores.
     this.native.postMessage({ type: 'exit' });
-    this.timer = setTimeout(() => this.finish(), 8000);
+    this.timer = setTimeout(() => this.finish(), 10_000);
   }
 
   async finish() {
@@ -94,11 +118,14 @@ class Session {
     clearTimeout(this.timer);
     this.native?.disconnect();
     this.port?.disconnect();
-    if (this.previousWindow) {
+    if (this.previousWindow && this.windowId != null) {
       const { state, ...bounds } = this.previousWindow;
       try {
+        if (state !== 'normal') await chrome.windows.update(this.windowId, { state: 'normal' });
         await chrome.windows.update(this.windowId, bounds);
-        if (state === 'maximized') await chrome.windows.update(this.windowId, { state });
+        if (state === 'maximized' || state === 'fullscreen') {
+          await chrome.windows.update(this.windowId, { state });
+        }
       } catch { /* The window was closed. */ }
     }
   }

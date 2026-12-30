@@ -4,10 +4,14 @@
   const loadIWER = globalThis.__xrealLoadIWER;
   delete globalThis.__xrealLoadIWER;
 
-  // Claim the extension's port even where WebXR is unavailable. Otherwise
-  // the page's own scripts could claim it.
+  // Claim the extension's port and pose node even where WebXR is unavailable,
+  // so a denied frame's own scripts can never claim them.
   const { port1: bridge, port2 } = new MessageChannel();
-  const announce = () => document.dispatchEvent(new MessageEvent('xreal-webxr:port', { ports: [port2] }));
+  const poseNode = document.createElement('span');
+  const announce = () => {
+    document.dispatchEvent(new FocusEvent('xreal-webxr:pose', { relatedTarget: poseNode }));
+    document.dispatchEvent(new MessageEvent('xreal-webxr:port', { ports: [port2] }));
+  };
   document.addEventListener('xreal-webxr:ready', announce, { once: true });
   announce();
   setTimeout(() => document.removeEventListener('xreal-webxr:ready', announce));
@@ -17,6 +21,8 @@
   if (policy?.features().includes('xr-spatial-tracking') && !policy.allowsFeature('xr-spatial-tracking')) return;
 
   const settings = { diagonalFov: 52, ipd: 63, stereo: 'auto', lead: 20 };
+  let hasCustomFov = false;
+  let modelNominalFov = null;
   const EYE_HEIGHT = 1.6;
   const NECK_TO_EYES = [0, 0.075, -0.08];
   const RAD = Math.PI / 180;
@@ -29,6 +35,7 @@
     aw * bz + ax * by - ay * bx + az * bw,
     aw * bw - ax * bx - ay * by - az * bz,
   ];
+  const invertQuat = ([x, y, z, w]) => [-x, -y, -z, w];
   const axisAngle = (x, y, z, angle) => {
     const s = Math.sin(angle / 2);
     return [x * s, y * s, z * s, Math.cos(angle / 2)];
@@ -46,36 +53,138 @@
     return q.map((v) => v / n);
   };
 
+  function nominalFovForModel(name) {
+    if (typeof name !== 'string') return null;
+    if (/one\s*pro/i.test(name)) return 57;
+    if (/\bone\b/i.test(name)) return 50;
+    if (/\b1s\b/i.test(name)) return 52;
+    return null;
+  }
+
+  const effectiveDiagonalFov = () => (hasCustomFov || modelNominalFov == null ? settings.diagonalFov : modelNominalFov);
+
   // --- Bridge to the extension ---
   const waiting = new Map();
+  let nextRequestId = 1;
   let pose = null;
+  let poseLost = false;
+  let hasReceivedPose = false;
+  let lastHeadQuat = [0, 0, 0, 1];
+  let lastPoseReceivedAt = 0;
   let clockOffset = Infinity;
+  let lastClockUpdateAt = 0;
+  let currentEpoch = 0;
+  let pendingRecenterEpoch = 0;
+  let localRecenterInverse = null;
+
+  function onPose(data) {
+    if (!data || !Array.isArray(data.q) || data.q.length !== 4) return;
+    if (typeof data.e === 'number') {
+      if (data.e < currentEpoch) return;
+      if (data.e > currentEpoch) {
+        currentEpoch = data.e;
+        if (currentEpoch >= pendingRecenterEpoch) {
+          pendingRecenterEpoch = 0;
+          localRecenterInverse = null;
+        }
+      }
+    }
+    if (pose && typeof data.seq === 'number' && typeof pose.seq === 'number' &&
+        data.e === pose.e && data.seq <= pose.seq) {
+      return;
+    }
+    const now = performance.now();
+    const sent = typeof data.s === 'number' ? data.s : data.t;
+    const observedOffset = now - sent;
+    if (!Number.isFinite(clockOffset) || Math.abs(observedOffset - clockOffset) > 250) {
+      clockOffset = observedOffset;
+    } else {
+      const dtSec = Math.max(0, (now - lastClockUpdateAt) / 1000);
+      // Time-based 50 ppm upward relaxation, independent of pose emission rate.
+      clockOffset = Math.min(clockOffset + 0.05 * dtSec, observedOffset);
+    }
+    lastClockUpdateAt = now;
+    lastPoseReceivedAt = now;
+    pose = data;
+    poseLost = false;
+    hasReceivedPose = true;
+  }
+
+  poseNode.addEventListener('p', () => {
+    const raw = poseNode.getAttribute('d');
+    if (!raw) return;
+    try { onPose(JSON.parse(raw)); } catch { /* ignore malformed frame */ }
+  });
+
+  function settleReply(type, value, id) {
+    if (id != null && waiting.has(id)) {
+      const entry = waiting.get(id);
+      clearTimeout(entry.timer);
+      waiting.delete(id);
+      entry.resolve(value);
+      return;
+    }
+    for (const [key, entry] of waiting) {
+      if (entry.reply === type) {
+        clearTimeout(entry.timer);
+        waiting.delete(key);
+        entry.resolve(value);
+        return;
+      }
+    }
+  }
+
+  function settleAllPending(value) {
+    for (const [, entry] of waiting) {
+      clearTimeout(entry.timer);
+      entry.resolve(value);
+    }
+    waiting.clear();
+  }
 
   bridge.onmessage = ({ data }) => {
+    if (!data) return;
     switch (data.type) {
-      case 'settings': Object.assign(settings, data.settings); applyOptics(); break;
+      case 'settings':
+        Object.assign(settings, data.settings);
+        if (typeof data.hasCustomFov === 'boolean') hasCustomFov = data.hasCustomFov;
+        applyOptics();
+        break;
       case 'pose':
-        // The smallest offset seen is the one with the least queueing delay.
-        clockOffset = Math.min(clockOffset + 0.001, performance.now() - data.t);
-        pose = data;
+        onPose(data);
         break;
-      case 'lost': pose = null; break;
+      case 'recentered':
+        if (typeof data.e === 'number' && data.e >= currentEpoch) {
+          currentEpoch = data.e;
+          if (currentEpoch >= pendingRecenterEpoch) {
+            pendingRecenterEpoch = 0;
+            localRecenterInverse = null;
+          }
+        }
+        settleReply('recentered', data, data.id);
+        break;
+      case 'lost':
+        // Hold the last rendered orientation rather than snapping violently to mouse origin.
+        poseLost = true;
+        break;
       case 'unavailable':
-        pose = null;
+        poseLost = true;
         console.warn('[XREAL WebXR]', data.error);
-        settle('placed', data);
-        // This can arrive before the session asks to enter.
-        if (active) active.unavailable = { ok: false, error: data.error };
-        settle('entered', { ok: false, error: data.error });
+        settleAllPending({ ok: false, error: data.error });
         break;
-      default: settle(data.type, data);
+      default:
+        settleReply(data.type, data, data.id);
     }
   };
-  const settle = (type, value) => { waiting.get(type)?.(value); waiting.delete(type); };
-  const request = (type, reply, timeout) => new Promise((resolve) => {
-    waiting.set(reply, resolve);
-    setTimeout(resolve, timeout, { ok: false, error: `No reply to “${type}”.` });
-    bridge.postMessage({ type });
+
+  const request = (type, reply, timeout, extra = {}) => new Promise((resolve) => {
+    const id = nextRequestId++;
+    const timer = setTimeout(() => {
+      waiting.delete(id);
+      resolve({ ok: false, error: `No reply to “${type}”.` });
+    }, timeout);
+    waiting.set(id, { reply, resolve, timer });
+    bridge.postMessage({ ...extra, type, id });
   });
 
   // --- Emulated headset ---
@@ -86,7 +195,7 @@
     device.ipd = settings.ipd / 1000;
     const width = innerWidth * (device.stereoEnabled ? 0.5 : 1);
     const aspect = width / Math.max(1, innerHeight);
-    device.fovy = 2 * Math.atan(Math.tan((settings.diagonalFov * RAD) / 2) / Math.hypot(1, aspect));
+    device.fovy = 2 * Math.atan(Math.tan((effectiveDiagonalFov() * RAD) / 2) / Math.hypot(1, aspect));
   }
 
   /** IWER keeps its state under symbols. Finds the one holding a given key. */
@@ -128,9 +237,21 @@
       // Both sessions draw to the same canvas, so previews wait their turn.
       const state = internals(session, 'onDeviceFrame');
       const drawFrame = state.onDeviceFrame;
+      let pausedWhileActive = false;
       state.onDeviceFrame = (...args) => {
-        if (active) state.deviceFrameHandle = requestAnimationFrame(state.onDeviceFrame);
-        else drawFrame(...args);
+        if (active) {
+          if (!pausedWhileActive) {
+            pausedWhileActive = true;
+            active.listeners.signal.addEventListener('abort', () => {
+              pausedWhileActive = false;
+              if (!internals(session, 'ended')?.ended) {
+                state.deviceFrameHandle = requestAnimationFrame(state.onDeviceFrame);
+              }
+            }, { once: true });
+          }
+          return;
+        }
+        drawFrame(...args);
       };
       const end = session.end.bind(session);
       session.end = async () => {
@@ -177,8 +298,11 @@
       value: async (mode, options = {}) => {
         if (mode === 'inline' && !active) return adoptInline(await requestSession(mode, options));
         const immersive = mode === 'immersive-vr' || mode === 'immersive-ar';
+        if (immersive && active) {
+          throw new DOMException('An immersive session is already active.', 'InvalidStateError');
+        }
         // Let IWER reject what it would reject, before touching the display.
-        if (!immersive || active || (options.requiredFeatures ?? []).some((f) => !supported.has(f))) {
+        if (!immersive || (options.requiredFeatures ?? []).some((f) => !supported.has(f))) {
           return requestSession(mode, options);
         }
         if (!navigator.userActivation.isActive) {
@@ -187,6 +311,7 @@
         const current = (active = new Presentation());
         try {
           await current.begin();
+          if (current.cancelled) throw new DOMException('The immersive session was cancelled.', 'AbortError');
           const session = await requestSession(mode, options);
           session.addEventListener('end', () => current.end(), { once: true });
           current.session = session;
@@ -208,45 +333,96 @@
     aim = { yaw: 0, pitch: 0 };    // Pointer offset from the view centre.
     walked = [0, 0];
     listeners = new AbortController();
+    refreshHz = 60;
 
     async begin() {
-      await request('place', 'placed', 1500);
-      await Promise.race([
-        document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, 2000)),
-      ]);
       this.listen();
-      const reply = this.unavailable ?? await request('enter', 'entered', 10_000);
-      if (!reply.ok) console.warn('[XREAL WebXR] Glasses unavailable:', reply.error);
+      const wantStereo = settings.stereo !== 'off';
+      const reply = await request('enter', 'entered', 15_000, { stereo: wantStereo });
+      if (this.cancelled) return;
+
+      if (!reply.ok) {
+        console.warn('[XREAL WebXR] Glasses unavailable:', reply.error);
+      } else {
+        if (typeof reply.e === 'number') currentEpoch = Math.max(currentEpoch, reply.e);
+        if (typeof reply.hz === 'number' && reply.hz > 0) this.refreshHz = reply.hz;
+        modelNominalFov = nominalFovForModel(reply.name);
+        // Move the window *after* Full SBS re-enumeration and Quartz un-mirroring.
+        await request('place', 'placed', 2000);
+        if (this.cancelled) return;
+      }
+
+      let domFullscreen = !!document.fullscreenElement;
+      if (!domFullscreen) {
+        await Promise.race([
+          document.documentElement.requestFullscreen({ navigationUI: 'hide' })
+            .then(() => { domFullscreen = true; }, () => {}),
+          new Promise((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      }
+      if (this.cancelled) return;
+
+      // If transient user activation expired during a slow display mode switch,
+      // ask the extension to fullscreen the browser window on the glasses.
+      if (!domFullscreen && !document.fullscreenElement && reply.ok) {
+        await request('place', 'placed', 1500, { fullscreen: true });
+        if (this.cancelled) return;
+      }
+
       device.stereoEnabled = settings.stereo === 'on' || (settings.stereo === 'auto' && reply.ok === true);
-      if (reply.ok) await this.wideDisplay();
+      if (reply.ok && device.stereoEnabled) await this.wideDisplay();
+      if (this.cancelled) return;
+
       applyOptics();
-      bridge.postMessage({ type: 'recenter' });
+      if (reply.ok) {
+        if (currentEpoch > 0) pendingRecenterEpoch = currentEpoch + 1;
+        bridge.postMessage({ type: 'recenter', id: nextRequestId++ });
+      }
+      // Seed clean identity viewer pose before the app creates its reference spaces.
+      lastHeadQuat = [0, 0, 0, 1];
+      device.position.set(0, EYE_HEIGHT, 0);
+      device.quaternion.set(0, 0, 0, 1);
       document.documentElement.requestPointerLock?.()?.catch?.(() => {});
     }
 
-    /** macOS takes a moment to notice the side-by-side display mode. */
+    /** macOS takes a moment to settle the side-by-side viewport bounds. */
     async wideDisplay() {
-      const deadline = performance.now() + 5000;
-      for (let steady = 0; steady < 4 && performance.now() < deadline;) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        steady = innerWidth / innerHeight > 2.5 ? steady + 1 : 0;
+      const deadline = performance.now() + 4000;
+      for (let steady = 0; steady < 4 && !this.cancelled && performance.now() < deadline;) {
+        if (innerWidth / Math.max(1, innerHeight) > 2.5) {
+          steady += 1;
+          if (steady >= 4) break;
+        } else {
+          steady = 0;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }
 
     stop() {
       this.cancelled = true;
-      this.session?.end().catch(() => {});
+      if (this.session) this.session.end().catch(() => {});
     }
 
     end() {
       if (active !== this) return;
       active = null;
+      this.cancelled = true;
       this.listeners.abort();
+      settleAllPending({ ok: false, error: 'Session ended.' });
       for (const id of ['trigger', 'squeeze', 'a-button', 'b-button']) controller.updateButtonValue(id, 0);
       controller.updateAxes('thumbstick', 0, 0);
       pose = null;
+      poseLost = false;
+      hasReceivedPose = false;
+      lastHeadQuat = [0, 0, 0, 1];
+      lastPoseReceivedAt = 0;
       clockOffset = Infinity;
+      lastClockUpdateAt = 0;
+      currentEpoch = 0;
+      pendingRecenterEpoch = 0;
+      localRecenterInverse = null;
+      modelNominalFov = null;
       bridge.postMessage({ type: 'exit' });
       if (document.pointerLockElement) document.exitPointerLock();
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -273,13 +449,17 @@
 
       const buttons = ['trigger', 'b-button', 'squeeze'];
       on('mousedown', (event) => {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+        }
         if (!document.pointerLockElement) document.documentElement.requestPointerLock?.()?.catch?.(() => {});
         if (buttons[event.button]) this.edges.push([buttons[event.button], 1]);
       });
       on('mouseup', (event) => { if (buttons[event.button]) this.edges.push([buttons[event.button], 0]); });
       on('mousemove', (event) => {
-        const target = pose ? this.aim : this.look;
-        const [yaw, pitch] = pose ? [22 * RAD, 13 * RAD] : [Infinity, 88 * RAD];
+        const useAim = hasReceivedPose;
+        const target = useAim ? this.aim : this.look;
+        const [yaw, pitch] = useAim ? [22 * RAD, 13 * RAD] : [Infinity, 88 * RAD];
         target.yaw = clamp(target.yaw - event.movementX * 0.0015, -yaw, yaw);
         target.pitch = clamp(target.pitch - event.movementY * 0.0015, -pitch, pitch);
       });
@@ -305,26 +485,43 @@
     }
 
     recenter() {
-      bridge.postMessage({ type: 'recenter' });
+      if (pose && typeof pose.e === 'number') {
+        localRecenterInverse = invertQuat(lastHeadQuat);
+        pendingRecenterEpoch = (currentEpoch || pose.e) + 1;
+      }
+      bridge.postMessage({ type: 'recenter', id: nextRequestId++ });
       this.look = { yaw: 0, pitch: 0 };
       this.aim = { yaw: 0, pitch: 0 };
       this.walked = [0, 0];
     }
 
     adjustFov(step) {
-      settings.diagonalFov = clamp(settings.diagonalFov + step, 20, 110);
+      hasCustomFov = true;
+      settings.diagonalFov = clamp(effectiveDiagonalFov() + step, 20, 110);
       applyOptics();
       bridge.postMessage({ type: 'fov', value: settings.diagonalFov });
     }
   }
 
   function headRotation(look) {
-    if (!pose) return yawPitch(look.yaw, look.pitch);
+    if (!hasReceivedPose) return yawPitch(look.yaw, look.pitch);
+    if (!pose || poseLost) return lastHeadQuat;
     // Carry the last sample forward to roughly when this frame is visible.
-    const age = clamp(performance.now() - pose.t - clockOffset + settings.lead, 0, 60) / 1000;
+    const now = performance.now();
+    const staleMs = now - lastPoseReceivedAt;
+    if (staleMs > 120) return lastHeadQuat;
+    let age = clamp(now - (pose.t + clockOffset) + settings.lead, 0, 80) / 1000;
+    if (staleMs > 50) age *= Math.exp(-(staleMs - 50) / 35);
     const speed = Math.hypot(...pose.w);
-    if (speed < 1e-6) return pose.q;
-    return multiply(pose.q, axisAngle(...pose.w.map((v) => v / speed), speed * age));
+    let q = pose.q;
+    if (speed >= 1e-6 && age > 0) {
+      q = multiply(q, axisAngle(...pose.w.map((v) => v / speed), speed * age));
+    }
+    if (localRecenterInverse && typeof pose.e === 'number' && pose.e < pendingRecenterEpoch) {
+      q = multiply(localRecenterInverse, q);
+    }
+    lastHeadQuat = q;
+    return q;
   }
 
   function updateFrame(elapsed) {
