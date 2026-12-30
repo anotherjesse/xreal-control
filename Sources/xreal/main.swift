@@ -1,4 +1,6 @@
 import Darwin
 import XrealControl
 
-exit(await XrealCLI.run(Array(CommandLine.arguments.dropFirst())))
+let arguments = Array(CommandLine.arguments.dropFirst())
+if BrowserHost.handles(arguments) { exit(await BrowserHost.run()) }
+exit(await XrealCLI.run(arguments))

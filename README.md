@@ -74,6 +74,10 @@ Open **Shortcuts…** in the panel. Click a key combination or **Record**, then 
 
 Hold **Control + Option + Command** for the defaults. You can also assign keys to cycle tint levels, toggle Side View or UltraWide, switch wear detection and toggle mirroring.
 
+## WebXR in Chrome
+
+The **[XREAL WebXR extension](extension/README.md)** makes the glasses appear as a headset to sites that support WebXR, with head tracking.
+
 ## Development
 
 Both executables share a Swift package with no external dependencies. You can open `Package.swift` in Xcode.
@@ -87,7 +91,7 @@ The debug preview uses simulated glasses, simulated displays and separate prefer
 
 With glasses attached, `XREAL_LIVE=1 swift test` adds a hardware read and a Quartz configuration check. The latter stages and cancels changes before they take effect. All glasses writes in the test suite go to simulated devices.
 
-The app and CLI talk to the glasses over their local USB network interface at `169.254.2.1:52999`. They use the macOS display APIs for mirroring and display modes. The app registers only the configured global key combinations. The `xreal eye` commands also read the Eye’s video from port `52995` while they run. It does not use the IMU, upload data or flash firmware. The firmware menu item opens [XREAL’s update page](https://www.xreal.com/ota/).
+The app and CLI talk to the glasses over their local USB network interface at `169.254.2.1:52999`. They use the macOS display APIs for mirroring and display modes. The app registers only the configured global key combinations. The `xreal eye` commands also read the Eye’s video from port `52995` while they run. The WebXR extension’s helper reads head motion from port `52998` while Chrome has it open. Nothing here uploads data or flashes firmware. The firmware menu item opens [XREAL’s update page](https://www.xreal.com/ota/).
 
 ## Credits
 

@@ -1,0 +1,28 @@
+<!doctype html><meta charset="utf-8"><title>Inline preview</title><body style="margin:0">
+<button id="enter">START AR</button>
+<script type="module">
+// The shape of the Immersive Web samples: an inline preview and an AR
+// session sharing one canvas.
+const canvas = Object.assign(document.createElement('canvas'), { width: 300, height: 200 });
+const gl = canvas.getContext('webgl2', { xrCompatible: true });
+document.body.append(canvas);
+window.frames_ = { inline: 0, ar: 0 };
+window.selects = [];
+async function run(session, key) {
+  session.addEventListener('select', () => selects.push(key));
+  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+  const space = await session.requestReferenceSpace(key === 'ar' ? 'local' : 'viewer');
+  session.requestAnimationFrame(function draw(time, frame) {
+    session.requestAnimationFrame(draw);
+    frames_[key]++;
+    window.views = frame.getViewerPose(space).views.length;
+  });
+}
+navigator.xr.requestSession('inline').then((session) => run(session, 'inline'));
+enter.onclick = async () => {
+  const session = await navigator.xr.requestSession('immersive-ar');
+  window.blend = session.environmentBlendMode;
+  session.addEventListener('end', () => { window.ended = true; });
+  run(session, 'ar');
+};
+</script>

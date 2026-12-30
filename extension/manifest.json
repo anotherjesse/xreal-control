@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "XREAL WebXR",
+  "version": "0.1.0",
+  "description": "Makes XREAL One-series glasses appear as a WebXR headset.",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtH5edAFDoRR5EVC5uKFbgZe/cgSzIiRnf8SKY0oZW9ApXPSFu3R55UZj8Npodyq9GFKW2cIZCwUMpuqBic6HREXtfV5L9Rf7eAfCntlvIn1qdm0vXp3p1bug9J04Y97Ua/6k5r0mW6Y+5Z//P4y0jLVzDgrKfI1LeMrixgfiTsSdfHj0vWJXYJ/TCjnWyuh2tz7eLsXVwX6czrzzKf16viU5o6zABRKYbLfsFDEr5VlH/y6q3oLvtX8VDn9/RefqH/FAh3Wq8nTlI5ljFLrT0sPuzN5YnBcscE7G7DgQLtAgqO33kh69bwuDlDEVzyqHNnm6Cx2wlbJrKCrb73sUlwIDAQAB",
+  "permissions": ["nativeMessaging", "scripting", "storage", "system.display"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "XREAL WebXR", "default_popup": "popup.html" }
+}

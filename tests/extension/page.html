@@ -1,0 +1,51 @@
+<!doctype html><meta charset="utf-8"><title>XR test</title><body>
+<script type="importmap">{"imports":{"three":"/three/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from '/three/examples/jsm/webxr/VRButton.js';
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setSize(400, 300);
+renderer.xr.enabled = true;
+document.body.append(renderer.domElement, VRButton.createButton(renderer));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000040);
+const ball = (color, x, y, z, r) => {
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(r, 32, 16), new THREE.MeshBasicMaterial({ color }));
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+};
+// Red sits 1 m away in the direction the fake head is turned; green is behind.
+ball(0xff0000, -Math.sin(Math.PI / 6), 1.6, -Math.cos(Math.PI / 6), 0.05);
+ball(0x00ff00, 0, 1.6, 3, 1);
+const camera = new THREE.PerspectiveCamera(70, 4 / 3, 0.1, 100);
+window.events = [];
+window.ungestured = await navigator.xr.requestSession('immersive-vr').then(() => 'started', (e) => e.name);
+const controller = renderer.xr.getController(0);
+for (const type of ['selectstart', 'select', 'selectend', 'squeeze']) controller.addEventListener(type, () => events.push(type));
+renderer.xr.addEventListener('sessionstart', () => events.push('start'));
+renderer.xr.addEventListener('sessionend', () => events.push('end'));
+document.addEventListener('click', () => events.push('page-click'));
+renderer.setAnimationLoop((time, frame) => {
+  renderer.render(scene, camera);
+  if (!frame) return;
+  const views = frame.getViewerPose(renderer.xr.getReferenceSpace())?.views;
+  if (!views) return;
+  const { x, y, z, w } = views[0].transform.orientation;
+  window.pose = { q: [x, y, z, w], eyes: views.map((v) => v.eye), p: views.map((v) => v.transform.position.x),
+    proj: [...views[0].projectionMatrix] };
+  // Centre of the red pixels in each half of the frame.
+  const gl = renderer.getContext(), W = gl.drawingBufferWidth, H = gl.drawingBufferHeight;
+  const data = new Uint8Array(W * H * 4);
+  gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, data);
+  window.red = [0, 1].map((eye) => {
+    let sum = 0, n = 0;
+    for (let row = 0; row < H; row += 2) for (let col = eye * (W >> 1); col < (eye + 1) * (W >> 1); col++) {
+      const i = (row * W + col) * 4;
+      if (data[i] > 200 && data[i + 1] < 60) { sum += col - eye * (W >> 1); n++; }
+    }
+    return n ? sum / n / (W >> 1) : null;
+  });
+  const target = renderer.getRenderTarget();
+  window.size = [W, H, innerWidth * devicePixelRatio, innerHeight * devicePixelRatio, target?.width, target?.height];
+});
+</script>
